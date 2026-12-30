@@ -1,0 +1,4 @@
+#include "menu_font.h"
+
+VCS_MENU_FONT RCDATA "pricedow.ttf"
+VCS_MENU_FONT_LICENSE RCDATA "pricedow-license.html"

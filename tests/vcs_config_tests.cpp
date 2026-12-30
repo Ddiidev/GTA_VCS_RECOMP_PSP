@@ -22,7 +22,8 @@ int main() {
         const std::filesystem::path path = root / "VCSNative.ini";
         {
             std::ofstream output(path, std::ios::trunc);
-            output << "[Display]\n"
+            output << "[Game]\nDataDirectory=\"Games on SSD/VCS # test\"\n"
+                   << "[Display]\n"
                    << "Enabled=yes\n"
                    << "ResolutionMode=Desktop\n"
                    << "Width=2560\n"
@@ -41,6 +42,7 @@ int main() {
                    << "InternalHeight=1440\n"
                    << "TextureCacheEntries=8192\n"
                    << "TextureCacheMB=256\n"
+                   << "PerformanceTuning=true\n"
                    << "ExperimentalGpuColorPreview=true\nGeometryDebugColors=true\n"
                    << "DumpGpuFrameVblank=2200\n"
                    << "[Timing]\n"
@@ -77,6 +79,8 @@ int main() {
         const vcs::VcsConfiguration config = vcs::load_vcs_configuration(path);
         require(config.loaded_from_file, "INI was not loaded");
         require(config.warnings.empty(), "valid INI produced warnings");
+        require(config.game_data_directory == "Games on SSD/VCS # test",
+                "Game.DataDirectory lost the relative path or spaces");
         require(config.display.enabled, "Display.Enabled was not parsed");
         require(config.display.resolution_mode == vcs::DisplayResolutionMode::Desktop,
                 "Desktop resolution mode was not parsed");
@@ -103,6 +107,9 @@ int main() {
         require(config.rendering.texture_cache_entries == 8192u &&
                 config.rendering.texture_cache_mb == 256u,
                 "texture cache limits were not parsed");
+        require(config.rendering.performance_tuning &&
+                    !vcs::RenderingConfiguration{}.performance_tuning,
+                "performance tuning must be opt-in and read from the INI");
         require(config.rendering.experimental_gpu_color_preview,
                 "GPU color preview was not parsed");
         require(config.rendering.gpu_geometry_debug_colors,

@@ -5,7 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string>
 
 namespace vcs {
 
@@ -18,6 +20,17 @@ namespace vcs {
 // scale factor (default 2).  Without the variable the host behaves exactly as
 // before and stays completely headless.
 [[nodiscard]] bool display_window_enabled();
+
+#ifdef _WIN32
+// Keep this on the owner stack. Windows CRT teardown can hold locks needed
+// by the message pump, so static destruction is too late to wait for it.
+struct Win32DisplayLifetime {
+    Win32DisplayLifetime() = default;
+    Win32DisplayLifetime(const Win32DisplayLifetime &) = delete;
+    Win32DisplayLifetime &operator=(const Win32DisplayLifetime &) = delete;
+    ~Win32DisplayLifetime();
+};
+#endif
 
 // Opens the window before the guest produces its first framebuffer so the boot
 // is visible from the start.  No-op when the window is disabled.
@@ -35,7 +48,8 @@ void display_window_present(const psprecomp::GuestMemory &memory,
 // rasterized at the supplied dimensions.
 void display_window_present_rgba(std::span<const std::byte> rgba,
                                  std::uint32_t width,
-                                 std::uint32_t height);
+                                 std::uint32_t height,
+                                 std::span<const std::byte> midpoint = {});
 
 // Pins the next frames to the source aspect, black-barred, whatever
 // Display.AspectRatio says.
@@ -66,9 +80,10 @@ struct HostInputState {
     std::uint32_t buttons{};
     std::uint8_t analog_x{128u};
     std::uint8_t analog_y{128u};
-    // -127..127, zero at rest.
+    // Guest camera units, zero at rest.
     int camera_x{};
     int camera_y{};
+    bool mouse_aim{};
     // Throttle and brake, kept apart from the button mask on purpose. They
     // reach the guest through the vehicle's own accessors rather than through
     // Cross and Square, so that W and S drive a car without sprinting and
@@ -80,6 +95,20 @@ struct HostInputState {
 
 // True once the user closed the window or pressed Escape.
 [[nodiscard]] bool display_window_close_requested();
+
+#ifdef _WIN32
+enum class PauseMapFilter : unsigned { None, Extras, Empire };
+struct PauseMapMotion {
+    float x{}, y{};
+    int zoom{};
+};
+[[nodiscard]] bool display_window_native_map_active();
+[[nodiscard]] PauseMapFilter display_window_take_map_filter();
+[[nodiscard]] PauseMapMotion display_window_take_map_motion();
+[[nodiscard]] bool display_window_save_dialog_available();
+[[nodiscard]] std::optional<std::size_t> display_window_choose_save_slot(
+    std::span<const std::wstring> labels, bool saving, unsigned preferred);
+#endif
 
 void display_window_shutdown();
 

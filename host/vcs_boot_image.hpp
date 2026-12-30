@@ -10,6 +10,7 @@ struct BootImageChunk { const unsigned char *data; std::uint32_t size; };
 struct BootImage {
     std::uint32_t address, image_size, entry, gp, arena_start;
     const char *source_sha256;
+    const char *revision;
     std::span<const BootImageChunk> chunks;
 };
 

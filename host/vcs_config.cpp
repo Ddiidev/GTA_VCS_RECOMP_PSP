@@ -337,9 +337,11 @@ void apply_rendering_key(VcsConfiguration &config, const std::string &key,
             config.rendering.internal_resolution_mode = InternalResolutionMode::Custom;
         else if (mode == "desktop" || mode == "native" || mode == "monitor")
             config.rendering.internal_resolution_mode = InternalResolutionMode::Desktop;
+        else if (mode == "720p" || mode == "1280x720")
+            config.rendering.internal_resolution_mode = InternalResolutionMode::Hd720;
         else
             warning(config, line,
-                    "Rendering.InternalResolutionMode expects PSP, Scale, Custom or Desktop");
+                    "Rendering.InternalResolutionMode expects PSP, Scale, Custom, Desktop or 720p");
         return;
     }
     if (key == "internalscale" || key == "scale") {
@@ -371,6 +373,16 @@ void apply_rendering_key(VcsConfiguration &config, const std::string &key,
             warning(config, line, "Rendering.DX12GEColor expects true/false");
         return;
     }
+    if (key == "dx12windowcopy") {
+        if (!parse_bool(value, config.rendering.dx12_window_copy))
+            warning(config, line, "Rendering.DX12WindowCopy expects true/false");
+        return;
+    }
+    if (key == "performancetuning") {
+        if (!parse_bool(value, config.rendering.performance_tuning))
+            warning(config, line, "Rendering.PerformanceTuning expects true/false");
+        return;
+    }
     if (key == "texturecacheentries" || key == "texturecachelimit") {
         if (!parse_u32(value, 256u, 32768u, config.rendering.texture_cache_entries))
             warning(config, line, "Rendering.TextureCacheEntries must be between 256 and 32768");
@@ -390,9 +402,33 @@ void apply_rendering_key(VcsConfiguration &config, const std::string &key,
         config.rendering.depth_precision = bits;
         return;
     }
-    if (key == "smaa" || key == "antialiasing") {
+    if (key == "fxaa" || key == "smaa" || key == "antialiasing") {
         if (!parse_bool(value, config.rendering.smaa))
-            warning(config, line, "Rendering.SMAA expects true/false");
+            warning(config, line, "Rendering.FXAA expects true/false");
+        return;
+    }
+    if (key == "fsr1" || key == "fsrtemporal") {
+        auto &quality = key == "fsr1" ? config.rendering.fsr1 : config.rendering.fsr_temporal;
+        const auto mode = lowercase_copy(value);
+        if (mode == "off") quality = Fsr1Quality::Off;
+        else if (mode == "balanced") quality = Fsr1Quality::Balanced;
+        else if (mode == "quality") quality = Fsr1Quality::Quality;
+        else if (mode == "ultraquality") quality = Fsr1Quality::UltraQuality;
+        else warning(config, line, "FSR expects Off, Balanced, Quality or UltraQuality");
+        return;
+    }
+    if (key == "dlss") {
+        const auto mode = lowercase_copy(value);
+        if (mode == "off") config.rendering.dlss = DlssQuality::Off;
+        else if (mode == "balanced" || mode == "moderate") config.rendering.dlss = DlssQuality::Balanced;
+        else if (mode == "quality") config.rendering.dlss = DlssQuality::Quality;
+        else if (mode == "ultraquality" || mode == "highquality") config.rendering.dlss = DlssQuality::UltraQuality;
+        else warning(config, line, "Rendering.DLSS expects Off, Balanced, Quality or UltraQuality");
+        return;
+    }
+    if (key == "framegeneration" || key == "framegen") {
+        if (!parse_bool(value, config.rendering.frame_generation))
+            warning(config, line, "Rendering.FrameGeneration expects true/false");
         return;
     }
     if (key == "anisotropicfiltering" || key == "anisotropy") {
@@ -683,6 +719,8 @@ InternalResolutionDimensions resolve_internal_resolution(
     case InternalResolutionMode::Custom:
         return {std::clamp(configuration.internal_width, 480u, 16384u),
                 std::clamp(configuration.internal_height, 272u, 16384u)};
+    case InternalResolutionMode::Hd720:
+        return {1280u, 720u};
     case InternalResolutionMode::Desktop:
 #if defined(__APPLE__)
         {
@@ -741,7 +779,14 @@ VcsConfiguration load_vcs_configuration(const std::filesystem::path &path) {
         }
         const std::string key = lowercase_copy(trim_copy(line.substr(0u, separator)));
         const std::string value = strip_inline_comment(line.substr(separator + 1u));
-        if (section == "textures") {
+        if (section == "game") {
+            if (key == "datadirectory") {
+                std::string_view directory = value;
+                if (directory.size() >= 2u && directory.front() == '"' && directory.back() == '"')
+                    directory = directory.substr(1u, directory.size() - 2u);
+                config.game_data_directory = directory;
+            } else warning(config, line_number, "unknown [Game] key '" + key + "'");
+        } else if (section == "textures") {
             if (key == "enabled") {
                 if (!parse_bool(value, config.texture_replacements))
                     warning(config, line_number, "Textures.Enabled expects true/false");
@@ -800,6 +845,23 @@ void initialize_vcs_configuration(const std::filesystem::path &executable_direct
     }
 
     VcsConfiguration loaded = load_vcs_configuration(path);
+#ifdef _WIN32
+    if (std::getenv("PSPRECOMP_LAUNCHED")) {
+        const char *backend = std::getenv("PSPRECOMP_GE_BACKEND");
+        if (backend && std::string_view(backend) == "directx12") {
+            loaded.rendering.backend = RenderingBackend::DirectX12;
+            loaded.rendering.dx12_ge_color = true;
+        } else {
+            loaded.rendering.backend = RenderingBackend::Vulkan;
+        }
+    }
+#endif
+    if (loaded.rendering.backend == RenderingBackend::DirectX12 && loaded.rendering.dx12_window_copy &&
+        (loaded.rendering.frame_generation || loaded.rendering.smaa ||
+         loaded.rendering.fsr1 != Fsr1Quality::Off)) {
+        warning(loaded, 0, "DX12WindowCopy requires XeSS-FG, FXAA and FSR 1 to be off; using direct presentation");
+        loaded.rendering.dx12_window_copy = false;
+    }
     load_proper_shaders_configuration(loaded, executable_directory / "ProperShaders.ini");
     loaded.initialized = true;
     loaded.executable_directory = executable_directory;
@@ -857,6 +919,9 @@ void publish_graphics_configuration(const VcsConfiguration &config) {
     auto &live = global_configuration();
     live.rendering = config.rendering;
     live.display = config.display;
+    live.audio.volume = config.audio.volume;
+    live.controls.mouse_sensitivity = config.controls.mouse_sensitivity;
+    live.controls.invert_camera_y = config.controls.invert_camera_y;
     live.timing.frame_rate = config.timing.frame_rate;
     live.draw_distance = config.draw_distance;
     live.texture_replacements = config.texture_replacements;
@@ -898,8 +963,29 @@ const char *internal_resolution_mode_name(InternalResolutionMode mode) noexcept 
     case InternalResolutionMode::Scale: return "Scale";
     case InternalResolutionMode::Custom: return "Custom";
     case InternalResolutionMode::Desktop: return "Desktop";
+    case InternalResolutionMode::Hd720: return "720p";
     }
     return "Unknown";
+}
+
+const char *fsr1_quality_name(Fsr1Quality quality) noexcept {
+    switch (quality) {
+    case Fsr1Quality::Off: return "Off";
+    case Fsr1Quality::Balanced: return "Balanced";
+    case Fsr1Quality::Quality: return "Quality";
+    case Fsr1Quality::UltraQuality: return "UltraQuality";
+    }
+    return "Off";
+}
+
+const char *dlss_quality_name(DlssQuality quality) noexcept {
+    switch (quality) {
+    case DlssQuality::Off: return "Off";
+    case DlssQuality::Balanced: return "Balanced";
+    case DlssQuality::Quality: return "Quality";
+    case DlssQuality::UltraQuality: return "UltraQuality";
+    }
+    return "Off";
 }
 
 const char *rendering_backend_name(RenderingBackend backend) noexcept {

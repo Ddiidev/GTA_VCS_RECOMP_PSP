@@ -81,6 +81,12 @@ public:
     const NidRegistry &nids() const noexcept;
 
     void register_function(std::uint32_t address, RecompiledFunction function, std::string name);
+    [[nodiscard]] RecompiledFunction replace_function(std::uint32_t address, RecompiledFunction function,
+                                                       std::string name) {
+        const auto original = lookup_function(address);
+        if (original) register_function(address, function, std::move(name));
+        return original;
+    }
     void register_hle(std::string library, std::uint32_t nid, HleFunction function);
     [[nodiscard]] bool has_function(std::uint32_t address) const;
     [[nodiscard]] std::size_t function_count() const noexcept;

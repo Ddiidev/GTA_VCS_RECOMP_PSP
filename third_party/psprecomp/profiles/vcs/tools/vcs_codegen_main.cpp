@@ -24,6 +24,13 @@
 #include <vector>
 
 namespace {
+// Several lowerings below target exact addresses of the US release
+// (ULUS10160). They are only correct for the binary they were verified
+// against, so another release (for example the EU ULES00502 build) must
+// regenerate with this disabled. Individual sites may add a stronger
+// instruction-signature check on top of this switch.
+bool g_us_patch_sites = true;
+
 struct Function {
     std::string name;
     std::uint32_t address{};
@@ -994,7 +1001,11 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
             // 0x08B64AD8 performs a forward LZ back-reference copy one byte at
             // a time. Preserve its register/error semantics while lowering the
             // copy itself to GuestMemory's overlap-aware bulk operation.
-            if (pc == 0x08B64AD8u) {
+            // The lowering assumes the loop head is `sltu t2, t6, s4`, so also
+            // require that exact instruction: the same address holds unrelated
+            // code in other VCS releases.
+            if (g_us_patch_sites && pc == 0x08B64AD8u &&
+                memory.load32(pc) == 0x01D4102Bu) {
                 body << "    ctx.set_gpr(10, ctx.gpr[14] < ctx.gpr[20] ? 1u : 0u);\n"
                      << "    if (ctx.gpr[10] == 0u) {\n"
                      << "        ctx.set_gpr(4, ctx.gpr[4] + static_cast<std::uint32_t>(1));\n"
@@ -1019,7 +1030,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
             // moving away and accepts continued penetration.  Reorient only
             // steep ped-vs-building contacts that agree with downward motion;
             // wall contacts and upward ceiling impacts remain untouched.
-            if (pc == 0x08931438u) {
+            if (g_us_patch_sites && pc == 0x08931438u) {
                 body << "    if (ctx.gpr[2] != 0u &&\n"
                      << "        (rt.memory().aot_load32(ctx.gpr[16] + 72u) & 14u) == 6u &&\n"
                      << "        (rt.memory().aot_load32(ctx.gpr[18] + 72u) & 14u) == 2u) {\n"
@@ -1083,14 +1094,14 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                     body << emit_regular(slot, pc + 4u);
                     if (decoded.kind == psprecomp::OpcodeKind::J) {
                         emit_target(body, target, function.entry_labels, "    ", function.executable_base, function.unit_span_bytes, function.direct_entry_ids, function.import_stubs);
-                    } else if (target == 0x08B648B0u) {
+                    } else if (g_us_patch_sites && target == 0x08B648B0u) {
                         // Keep the VCS raw-DEFLATE entry visible to Runtime so
                         // install_profile can select the verified host decoder.
                         // With PSPRECOMP_NO_FAST_DEFLATE the same dispatch lands
                         // in the original generated guest implementation.
                         body << "    ctx.pc = 0x08B648B0u;\n"
                              << "    return;\n";
-                    } else if (target == 0x088B1554u) {
+                    } else if (g_us_patch_sites && target == 0x088B1554u) {
                         const std::uint32_t return_pc = pc + 8u;
                         body << "    ctx.pc = 0x088B1554u;\n"
                              << "    rt.invoke_native_fast_path(0x088B1554u, ctx);\n"
@@ -1108,7 +1119,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                         // re-decodes a dense entry id and burns the local-transfer
                         // counter. The delay slot and $ra write have already run.
                         body << "    goto L_" << psprecomp::hex32(target).substr(2) << ";\n";
-                    } else if (target == 0x088B1780u) {
+                    } else if (g_us_patch_sites && target == 0x088B1780u) {
                         const std::uint32_t return_pc = pc + 8u;
                         body << "    ctx.pc = " << psprecomp::hex32(target) << "u;\n"
                              << "    rt.invoke_native_fast_path(0x088B1780u, ctx);\n"
@@ -1163,7 +1174,7 @@ std::string emit_function_source(const GeneratedFunctionInput &function,
                         body << "    ctx.set_gpr(" << link << ", " << psprecomp::hex32(pc + 8u) << "u);\n";
                     }
                     body << emit_regular(slot, pc + 4u);
-                    if (decoded.kind == psprecomp::OpcodeKind::Jalr && pc == 0x0886269Cu) {
+                    if (g_us_patch_sites && decoded.kind == psprecomp::OpcodeKind::Jalr && pc == 0x0886269Cu) {
                         const std::uint32_t return_pc = pc + 8u;
                         body << "    ctx.pc = jump_target;\n"
                              << "    rt.invoke_native_fast_path(0x088B1780u, ctx);\n"
@@ -1714,8 +1725,8 @@ int generate_auto(const std::filesystem::path &elf_path,
 int main(int argc, char **argv) {
     try {
         if (argc >= 4 && std::string_view(argv[2]) == "--auto") {
-            if (argc > 6) {
-                std::cerr << "Usage: psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [unit_span_bytes]\n";
+            if (argc > 7) {
+                std::cerr << "Usage: psp_recomp <ELF> --auto <generated_dir> [load_base_hex] [unit_span_bytes] [us_patch_sites]\n";
                 return 2;
             }
             const std::uint32_t load_base = argc >= 5
@@ -1724,6 +1735,7 @@ int main(int argc, char **argv) {
             const std::uint32_t unit_span = argc >= 6
                 ? static_cast<std::uint32_t>(std::stoul(argv[5], nullptr, 0))
                 : 0x20000u;
+            if (argc >= 7) g_us_patch_sites = std::stoul(argv[6], nullptr, 0) != 0u;
             if (unit_span == 0u || (unit_span & 3u) != 0u) throw psprecomp::Error("unit_span_bytes must be non-zero and 4-byte aligned");
             return generate_auto(argv[1], argv[3], load_base, unit_span);
         }

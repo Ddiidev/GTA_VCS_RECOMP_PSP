@@ -48,4 +48,7 @@ void project2dfx_render_frame(psprecomp::GuestMemory &memory,
                               std::uint64_t vblank,
                               std::uint32_t display_framebuffer) noexcept;
 
+// The PSP clock global has region-specific addresses in ULUS and ULES builds.
+void project2dfx_set_game_clock_address(std::uint32_t address) noexcept;
+
 } // namespace vcs

@@ -72,6 +72,12 @@ constexpr std::uint32_t kGpFarClipOffset  = 7796u; // CDraw::ms_fFarClipZ
 // frame before the real cross-unit call at 0x08A24130.
 constexpr std::uint32_t kTheCamera = 0x08BC7E30u;
 constexpr std::uint32_t kCameraBaseLodDistance = 0x7A8u;
+constexpr std::uint32_t kEuFarClipSetter = 0x08A1B100u;
+constexpr std::uint32_t kEuCameraLodGetter = 0x08A1ED24u;
+constexpr std::uint32_t kEuCameraLodContinue = 0x08A244CCu;
+constexpr std::uint32_t kEuVisibilitySetup = 0x08946490u;
+constexpr std::uint32_t kEuVisibilityContinue = 0x089464A0u;
+constexpr std::uint32_t kEuCamera = 0x08BC81F0u;
 
 std::string trim_copy(std::string value) {
     auto is_space = [](unsigned char c) { return std::isspace(c) != 0; };
@@ -183,10 +189,11 @@ void store_float(psprecomp::Runtime &runtime, std::uint32_t address, float value
 // Far clip controls the camera's outer clipping plane. Individual object LOD
 // checks also need the camera multiplier below; extending the plane alone cannot
 // make an already culled object visible.
+template <std::uint32_t FarClipOffset>
 void far_clip_setter_patch(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     const float multiplier = vcs_configuration().draw_distance.world;
     const float far_clip = ctx.fpr[12] * multiplier;
-    store_float(runtime, ctx.gpr[28] + kGpFarClipOffset, far_clip);
+    store_float(runtime, ctx.gpr[28] + FarClipOffset, far_clip);
     static float last_world = -1.0f;
     if (last_world != multiplier) {
         std::cerr << "[graphics-distance] world=" << multiplier
@@ -201,11 +208,13 @@ void far_clip_setter_patch(psprecomp::Runtime &runtime, psprecomp::AllegrexConte
 // (gp - 5504). Its caller multiplies the freshly computed +0x7A8 by this return.
 // Leave +0x7A0 unchanged: population/gameplay also read that companion value.
 // This follows the camera path identified by ThirteenAG's VCS WidescreenFix.
+template <std::uint32_t Continue>
 void camera_lod_getter_patch(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     ctx.fpr[0] = load_float(runtime, ctx.gpr[28] - 5504u);
-    if (ctx.gpr[31] == kCameraLodContinue && ctx.gpr[16] == kTheCamera) {
+    if (ctx.gpr[31] == Continue &&
+        runtime.memory().contains(ctx.gpr[16] + kCameraBaseLodDistance, 4u)) {
         const float multiplier = vcs_configuration().draw_distance.lod;
-        const float base = load_float(runtime, kTheCamera + kCameraBaseLodDistance);
+        const float base = load_float(runtime, ctx.gpr[16] + kCameraBaseLodDistance);
         ctx.fpr[0] *= multiplier;
         static float last_lod = -1.0f;
         if (last_lod != multiplier) {
@@ -222,30 +231,33 @@ void camera_lod_getter_patch(psprecomp::Runtime &runtime, psprecomp::AllegrexCon
 // Stock SetRenderWareCamera derives these from +0x7A0, whereas ordinary
 // model/ped selection uses +0x7A8. Scale only the renderer's copies: +0x7A0
 // itself also controls population/despawning and must remain untouched.
+template<std::uint32_t Continue>
 void visibility_camera_setup(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     ctx.gpr[29] -= 16u;
     runtime.memory().store32(ctx.gpr[29], ctx.gpr[31]);
     runtime.memory().store32(ctx.gpr[28] - 18096u, ctx.gpr[4]);
-    ctx.gpr[31] = kVisibilityCameraContinue;
+    ctx.gpr[31] = Continue;
     ctx.pc = 0x08890828u; // Original Rsl camera frame lookup, then our continuation.
 }
 
+template<std::uint32_t Camera, std::uint32_t Thresholds>
 void visibility_camera_continue(psprecomp::Runtime &runtime, psprecomp::AllegrexContext &ctx) {
     auto &mem = runtime.memory();
     const auto gp = ctx.gpr[28];
     mem.store32(gp - 18092u, ctx.gpr[2] + 64u);
-    const auto mode = mem.load16(kTheCamera + 112u + 608u * mem.load8(kTheCamera + 80u));
-    const float ordinary = load_float(runtime, kTheCamera + 0x7A8u);
-    const float vehicle = load_float(runtime, kTheCamera + 0x7A0u) * vcs_configuration().draw_distance.lod;
+    const auto mode = mem.load16(Camera + 112u + 608u * mem.load8(Camera + 80u));
+    const float ordinary = load_float(runtime, Camera + 0x7A8u);
+    const float vehicle = load_float(runtime, Camera + 0x7A0u) * vcs_configuration().draw_distance.lod;
+    const auto base = gp + Thresholds;
     const auto square = [](float x) { return x * x; };
-    store_float(runtime, gp + 8944u, mode == 1u || mode == 37u ? 1000000.0f : square(20.0f * ordinary));
-    store_float(runtime, gp + 8916u, square(50.0f * vehicle));
-    store_float(runtime, gp + 8928u, square(50.0f * vehicle));
-    store_float(runtime, gp + 8920u, square(70.0f * vehicle));
-    store_float(runtime, gp + 8924u, square(90.0f * vehicle));
-    store_float(runtime, gp + 8932u, square(110.0f * vehicle));
-    store_float(runtime, gp + 8936u, square(70.0f * ordinary));
-    store_float(runtime, gp + 8940u, square(70.0f * ordinary));
+    store_float(runtime, base + 28u, mode == 1u || mode == 37u ? 1000000.0f : square(20.0f * ordinary));
+    store_float(runtime, base, square(50.0f * vehicle));
+    store_float(runtime, base + 12u, square(50.0f * vehicle));
+    store_float(runtime, base + 4u, square(70.0f * vehicle));
+    store_float(runtime, base + 8u, square(90.0f * vehicle));
+    store_float(runtime, base + 16u, square(110.0f * vehicle));
+    store_float(runtime, base + 20u, square(70.0f * ordinary));
+    store_float(runtime, base + 24u, square(70.0f * ordinary));
     ctx.gpr[31] = mem.load32(ctx.gpr[29]);
     ctx.gpr[29] += 16u;
     ctx.pc = ctx.gpr[31];
@@ -281,6 +293,36 @@ void npc_range_patch(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
 void install_draw_distance_patch(psprecomp::Runtime &runtime,
                                  const std::filesystem::path &ini_path) {
     g_config = load_config(ini_path);
+    const auto &memory = runtime.memory();
+    const auto matches_leaf = [&](std::uint32_t address, std::uint32_t delay_slot) {
+        return runtime.has_function(address) && memory.contains(address, 8u) &&
+               memory.load32(address) == 0x03E00008u &&
+               memory.load32(address + 4u) == delay_slot;
+    };
+    if (matches_leaf(kEuFarClipSetter, 0xE78C1E94u) &&
+        matches_leaf(kEuCameraLodGetter, 0xC780EA80u)) {
+        runtime.register_function(kEuFarClipSetter, &far_clip_setter_patch<7828u>, "vcs_eu_far_clip");
+        runtime.register_function(kEuCameraLodGetter, &camera_lod_getter_patch<kEuCameraLodContinue>,
+                                  "vcs_eu_camera_lod");
+#if defined(VCS_GE_DX12)
+        // Override the entry as well as its continuation. The AOT caller
+        // can otherwise jump straight back to the local continuation label.
+        if (runtime.has_function(kEuVisibilitySetup) && runtime.has_function(kEuVisibilityContinue) &&
+            memory.contains(kEuVisibilitySetup, 24u) &&
+            memory.load32(kEuVisibilitySetup) == 0x27BDFFF0u &&
+            memory.load32(kEuVisibilitySetup + 8u) == 0x0E22420Au &&
+            memory.load32(kEuVisibilityContinue) == 0x3C0508BDu &&
+            memory.load32(kEuVisibilityContinue + 4u) == 0x24A581F0u) {
+            runtime.register_function(kEuVisibilitySetup, &visibility_camera_setup<kEuVisibilityContinue>,
+                                      "vcs_eu_visibility_setup");
+            runtime.register_function(kEuVisibilityContinue, &visibility_camera_continue<kEuCamera, 8948u>,
+                                      "vcs_eu_visibility_thresholds");
+            std::cerr << "[draw-distance] ULES-00502 vehicle LOD thresholds installed\n";
+        }
+#endif
+        std::cerr << "[draw-distance] ULES-00502 far-clip and camera LOD hooks installed\n";
+        return;
+    }
 
     if (!g_config.enabled) {
         std::cerr << "[draw-distance] legacy traffic patches disabled; live far-clip/model-LOD controls installed\n";
@@ -299,8 +341,23 @@ void install_draw_distance_patch(psprecomp::Runtime &runtime,
     // a dead hook looking installed.
     std::uint32_t live = 0u;
     std::uint32_t dead = 0u;
+    std::uint32_t skipped = 0u;
+    // The EU ULES-00502 image puts a different function at some of these
+    // addresses. Replacing it would corrupt the camera/visibility logic, so
+    // refuse when the first instruction is the EU code already identified.
+    const auto eu_foreign = [&](std::uint32_t address, std::uint32_t first_word) {
+        return first_word != 0u && runtime.memory().contains(address, 4u) &&
+               runtime.memory().load32(address) == first_word;
+    };
     const auto hook = [&](std::uint32_t address, psprecomp::Runtime::RecompiledFunction function,
-                          std::string name, const char *what) {
+                          std::string name, const char *what,
+                          std::uint32_t eu_foreign_word = 0u) {
+        if (eu_foreign(address, eu_foreign_word)) {
+            ++skipped;
+            std::cerr << "[draw-distance] hook " << what << " em " << psprecomp::hex32(address)
+                      << " PULADO (no codigo EU este endereco e outra funcao)\n";
+            return;
+        }
         const bool exists = runtime.has_function(address);
         if (exists) {
             runtime.register_function(address, function, std::move(name));
@@ -314,10 +371,12 @@ void install_draw_distance_patch(psprecomp::Runtime &runtime,
     };
 
     { // Always reachable: live settings can switch from stock distance at runtime.
-        hook(kFarClipSetter, &far_clip_setter_patch, "vcs_draw_distance_far_clip", "far_clip");
-        hook(kCameraLodGetter, &camera_lod_getter_patch, "vcs_draw_distance_camera_lod", "camera_lod");
-        hook(kVisibilityCameraSetup, &visibility_camera_setup, "vcs_visibility_camera_setup", "vehicle_lod_setup");
-        hook(kVisibilityCameraContinue, &visibility_camera_continue, "vcs_visibility_camera_continue", "vehicle_lod_thresholds");
+        // EU 0x08A1AD6C starts with `beq v0,zero` (float comparator), not a setter.
+        hook(kFarClipSetter, &far_clip_setter_patch<kGpFarClipOffset>, "vcs_draw_distance_far_clip", "far_clip", 0x10400009u);
+        hook(kCameraLodGetter, &camera_lod_getter_patch<kCameraLodContinue>, "vcs_draw_distance_camera_lod", "camera_lod");
+        // EU 0x08946158 starts with `bne a0,zero`, a distance comparison block.
+        hook(kVisibilityCameraSetup, &visibility_camera_setup<kVisibilityCameraContinue>, "vcs_visibility_camera_setup", "vehicle_lod_setup", 0x14800008u);
+        hook(kVisibilityCameraContinue, &visibility_camera_continue<kTheCamera, 8916u>, "vcs_visibility_camera_continue", "vehicle_lod_thresholds");
     }
 
     if (g_config.enabled && g_config.vehicles > 1.0f) {
@@ -326,7 +385,8 @@ void install_draw_distance_patch(psprecomp::Runtime &runtime,
     if (g_config.enabled && g_config.npcs > 1.0f) {
         hook(kNpcRangeSetup, &npc_range_patch, "vcs_draw_distance_npc_range", "npc_range");
     }
-    std::cerr << "[draw-distance] hooks vivos=" << live << " mortos=" << dead << "\n";
+    std::cerr << "[draw-distance] hooks vivos=" << live << " mortos=" << dead
+              << " pulados=" << skipped << "\n";
 
     std::cerr << "[draw-distance] enabled"
               << " world=" << g_config.world

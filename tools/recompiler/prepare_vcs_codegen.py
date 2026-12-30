@@ -8,7 +8,7 @@ import hashlib
 from pathlib import Path
 
 
-UPSTREAM_SHA256 = "452bc182e0ac648d4384ca140c4ec1f3f8671a417357c8ada9d093cbef131b0d"
+UPSTREAM_SHA256 = "9193c8a427422847e3f7b1f6bcad2487ea1c074bb4bf953cbccffb42569d05b1"
 
 
 def replace_once(text: str, old: str, new: str) -> str:

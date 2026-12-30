@@ -1,0 +1,16 @@
+#pragma once
+
+namespace vcs {
+inline constexpr char kRawModelShaderHlsl[] = R"GE_MODEL_HLSL(
+@VCS_GE_MODEL_HLSL@
+)GE_MODEL_HLSL";
+
+inline constexpr char kRawModelVertexEntryHlsl[] = R"GE_MODEL_HLSL(
+VSOut VSMainRaw(uint vertexIndex : SV_VertexID) {
+    VSIn input;
+    decodeRawModel(vertexIndex, input.position, input.color, input.uv, input.q);
+    input.fogFactor = 1.0;
+    return VSMain(input);
+}
+)GE_MODEL_HLSL";
+} // namespace vcs

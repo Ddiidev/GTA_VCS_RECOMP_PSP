@@ -17,13 +17,7 @@ namespace vcs {
 // analog movement everywhere else, without the host ever having to ask the
 // guest whether the player is driving.
 //
-// Addresses, found with ThirteenAG's own byte patterns against our EBOOT and
-// cross-checked against the camera hook he resolves to 0x0898E098:
-//
-//   0x0898D2D8  accelerator, returns CROSS  (pad offset 0x2A) when enabled
-//   0x0898D140  brake,       returns SQUARE (pad offset 0x26) when enabled
-//
-// Both are edited in generated_unit_0098.cpp, next to the camera hook.
+// The European build registers the accessors in vcs_pc_input_patch.cpp.
 
 // Pad field the accelerator reads: CROSS normally, RIGHTSHOULDER1 under the
 // modern scheme. Byte offset into CPad, for aot_load16.
@@ -55,12 +49,10 @@ void vcs_set_host_drive_inputs(bool accelerate, bool brake) noexcept;
 // itself is the signal -- no player structure to find, no pointer to chase.
 void vcs_note_vehicle_control_read() noexcept;
 
-// True while the guest has been reading vehicle controls recently.
+// Uses the player's occupancy state when published by the game profile.
 //
-// Held for a short while after the last read rather than cleared immediately:
-// the guest polls its pad and the host polls the keyboard on unrelated clocks,
-// and a flag that decayed between two frames would make the controls flicker
-// between the on-foot and the driving mapping.
+// Other profiles can report vehicle reads if no occupancy state is available.
 [[nodiscard]] bool vcs_player_in_vehicle() noexcept;
+void vcs_set_player_vehicle_context(bool driving) noexcept;
 
 } // namespace vcs

@@ -1,4 +1,4 @@
-add_library(vcs_patches STATIC mission_fps.cpp mission_fps_hooks.cpp weapon_timing.cpp swimming_timing.cpp)
+add_library(vcs_patches STATIC mission_fps.cpp mission_fps_hooks.cpp pal_game_clock.cpp weapon_timing.cpp swimming_timing.cpp)
 target_include_directories(vcs_patches PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(vcs_patches PUBLIC psprecomp_core)
 
@@ -13,7 +13,10 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     # an artificial direct call to the registered hook.
     set(mission_aot_sources
         "${VCS_PROFILE_DIR}/game/generated/generated_unit_0023.cpp"
+        "${VCS_PROFILE_DIR}/game/generated/generated_unit_0025.cpp"
         "${VCS_PROFILE_DIR}/game/generated/generated_unit_0128.cpp"
+        "${VCS_PROFILE_DIR}/game/generated/generated_unit_0131.cpp"
+        "${VCS_PROFILE_DIR}/game/generated/generated_unit_0167.cpp"
         "${VCS_PROFILE_DIR}/game/generated/generated_unit_0174.cpp")
     set(mission_entries "")
     foreach(mission_source IN LISTS mission_aot_sources)
@@ -22,14 +25,15 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
         list(APPEND mission_entries ${mission_found})
     endforeach()
     list(REMOVE_DUPLICATES mission_entries)
-    list(REMOVE_ITEM mission_entries recomp_unit_0023_entry recomp_unit_0128_entry recomp_unit_0174_entry)
+    list(REMOVE_ITEM mission_entries recomp_unit_0023_entry recomp_unit_0025_entry recomp_unit_0128_entry
+        recomp_unit_0131_entry recomp_unit_0167_entry recomp_unit_0174_entry)
     set(mission_stubs "#include \"psprecomp/runtime.hpp\"\n#include <cstdlib>\nnamespace psprecomp {\n")
     foreach(mission_entry IN LISTS mission_entries)
         string(APPEND mission_stubs "void ${mission_entry}(Runtime&, AllegrexContext&, std::uint16_t, GuestMemory::AotFastView&) { std::abort(); }\n")
     endforeach()
     string(APPEND mission_stubs "}\n")
     file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/mission_stubs.cpp" CONTENT "${mission_stubs}")
-    add_executable(vcs_mission_fps_aot_tests tests/mission_fps_aot_tests.cpp
+    add_executable(vcs_mission_fps_aot_tests tests/mission_fps_aot_tests.cpp tests/pal_clock_aot_tests.cpp
         ${mission_aot_sources} "${CMAKE_CURRENT_BINARY_DIR}/mission_stubs.cpp")
     target_include_directories(vcs_mission_fps_aot_tests PRIVATE "${VCS_PROFILE_DIR}/game/generated")
     target_link_libraries(vcs_mission_fps_aot_tests PRIVATE vcs_patches)

@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 static void require(bool condition, const char *message) {
     if (!condition) throw std::runtime_error(message);
@@ -13,10 +14,18 @@ int main(int argc, char **argv) {
     try {
         const auto &image = vcs::game_boot_image();
         psprecomp::GuestMemory actual(32u * 1024u * 1024u);
-        require(image.address == 0x08804000u && image.image_size == 6843172u,
-                "wrong ULUS10160 memory extent");
-        require(image.entry == 146098648u && image.gp == 146480480u
-                && image.arena_start == 149466112u, "wrong initial registers/heap boundary");
+        const std::string_view revision = image.revision;
+        require(image.address == 0x08804000u, "wrong initial memory address");
+        if (revision == "ULES00502 1.02") {
+            require(image.image_size == 6844132u, "wrong ULES00502 memory extent");
+            require(image.entry == 146099640u && image.gp == 146481440u
+                    && image.arena_start == 149466880u, "wrong ULES00502 initial registers/heap boundary");
+        } else {
+            require(revision == "ULUS10160 1.03", "unexpected boot image revision");
+            require(image.image_size == 6843172u, "wrong ULUS10160 memory extent");
+            require(image.entry == 146098648u && image.gp == 146480480u
+                    && image.arena_start == 149466112u, "wrong ULUS10160 initial registers/heap boundary");
+        }
         vcs::initialize_game_memory(actual);
         const auto pristine = actual.bytes();
         std::fill_n(actual.raw_pointer(image.address, image.image_size), image.image_size, 0xCC);

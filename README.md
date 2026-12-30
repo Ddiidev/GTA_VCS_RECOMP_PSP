@@ -56,6 +56,99 @@ Rebuild later with:
 bash tools/build.sh
 ```
 
+On Windows, the launcher runs `VCSNative.exe` for Vulkan. To build the
+DirectX 12 alternative, configure a separate build directory with
+`-DVCS_WINDOWS_VULKAN_GE=OFF`, build `VCSNative`, and place the resulting
+executable beside the launcher as `VCSNativeDX12.exe`. The launcher shares
+the INI, assets and save directory between both executables.
+
+### Windows DX12 60 FPS profile
+
+For the Windows PAL build, place the Release executable as
+`build-eu-game/bin/Release/VCSNativeDX12-60.exe` alongside the existing
+runtime DLLs, `PSP_DATA`, `Textures` and `SAVEDATA`. Run
+`Iniciar VCS DX12 60.cmd` from the repository. The script copies
+`config/VCSNative-DX12-60.ini` on first use only. It shares the saves and
+uses separate settings for 1080p internal rendering, 60 FPS, native GPU
+model decoding, HD replacements, 6x model and world distance, and no frame
+generation. The regular launcher and its INI remain independent.
+
+New MinGW GCC Release builds for Windows DX12 use `-O3` on 20 frequently
+executed AOT units from a city drive. Existing CMake caches retain their
+choice. Configure with `-DPSPRECOMP_HOT_GENERATED_OPT_LEVEL=3` to update
+an older build or `-DPSPRECOMP_HOT_GENERATED_OPT_LEVEL=1` for the previous
+level. This profile leaves the generated sources and floating-point rules
+unchanged.
+
+On Windows with DX12, the PAL game follows the host monotonic clock from
+its first game frame. The original loader keeps its own startup schedule.
+The [PAL clock patch](patches/README.md#pal-game-and-mission-clocks) shares
+elapsed milliseconds across the game, scripts and on-screen timer. Selecting
+120 in this build still leaves two virtual display waits per game frame, so
+the game normally produces about 60 native frames per second.
+
+Use `Medir VCS DX12 60.cmd` to collect native frame timing with a temporary
+profile. Run `tools/report_windows_frame_pacing.py` on that session's
+`stderr.log` with `--start-vblank` and `--end-vblank` around gameplay.
+The `guest_clock` section compares the PSP clock with elapsed host time.
+With `PSPRECOMP_GUEST_CLOCK_DIAG=1` the shortcut also records the actual PAL
+game timer. The `game_clock` report pairs adjacent normal updates, including
+repeated samples when two display waits share a game frame. Paused, scaled
+and clamped updates can leave gaps. Check sample coverage, `speed_ratio`
+and `fastest_three_seconds` separately for both clocks. A ratio near 1
+means real time. Individual mission scripts can still pause their timers.
+
+If the selected window includes a frame marked `native_render=0` (DLSS,
+FSR or frame generation enabled), the report omits FPS and sets
+`fps_excluded`. Select a native window between settings changes. For older
+captures without this marker, verify the active settings separately.
+
+The measurement shortcut enables `PSPRECOMP_FRAME_CPU_DIAG=1`. The report
+compares CPU time on the vblank thread with matching wall time for at least
+one second. The percentage is relative to one logical processor. Use it
+over an interval because Windows reports CPU time in coarse ticks. At 120 Hz
+two vblanks can contribute to a single game frame.
+
+With at least 5 GiB of available physical memory at initialization, DX12
+can preload up to 1 GiB of registered disc archives and audio, and keep up
+to 1.5 GiB of decoded HD textures in system RAM. Visible images take priority
+over background world and character decoding. The GPU texture cache has
+a separate budget. With performance tuning enabled, DX12 can create empty
+texture resources for common dimensions and mip counts at startup. Images
+are still uploaded on first use. The reserve uses at most 128 MiB of the
+texture heaps, or up to 384 MiB with a 1 GiB cache, at least 4,096 entries,
+192 heap pages and 2 GiB available in the local DXGI budget. Other sizes
+and exhausted buckets fall back to normal allocation.
+
+For diagnostics, `PSPRECOMP_DX12_TEXTURE_RESERVE=0` skips the startup reserve
+while keeping the heap pool. Use `PSPRECOMP_DX12_TEXTURE_HEAP_POOL=0` to
+disable both. `PSPRECOMP_DX12_DISC_PRELOAD=0` and `PSPRECOMP_DX12_PRELOAD_HD=0`
+disable disc and HD texture preloading independently.
+
+For the optional Windows graphics features, configure these SDK paths:
+
+- `VCS_FSR_SDK_DIR` points to `Kits/FidelityFX` from AMD FSR SDK 2.4. Both
+  backends use the temporal upscaler supported by the selected GPU.
+- `VCS_DLSS_SDK_DIR` points to NVIDIA DLSS SDK 310.9.16. Building the NGX
+  bridge requires the x64 MSVC Build Tools even if the game uses MinGW.
+- `VCS_XESS_SDK_DIR` points to Intel XeSS SDK for DirectX 12 frame generation.
+
+CMake stages the required DLLs with the executable. When installing the
+DirectX 12 build beside the launcher, copy its SDK DLLs alongside it. The
+graphics menu offers the features supported by the active adapter. Select
+NVIDIA DLSS or AMD FSR for scaling. For DirectX 12 frame generation, stage
+`nvngx_dlssg.dll` when available. The backend checks NVIDIA support and
+initialization first and can use XeSS-FG when DLSS-FG is unavailable.
+XeSS-FG can combine with DLSS or temporal FSR in DirectX 12. Frame generation
+requires direct presentation.
+
+The Windows DX12 menu sets the internal resolution automatically while DLSS
+is active. Fullscreen uses the desktop resolution for output. On a 1920×1080
+desktop, Quality renders at 1280×720 and reconstructs the scene at 1920×1080.
+DLAA (`DLSS=UltraQuality` in the INI) renders at 1920×1080. Both modes cover
+the same view as native rendering. The game's 512×320 world region and its
+480×272 HUD use separate coordinate systems.
+
 Run `Start VCS.command` on macOS or `Start VCS.sh` on Linux. Saves and settings
 live under `userdata/` and survive rebuilds. The Linux executable is native and
 does not need Proton.
@@ -69,6 +162,14 @@ bash tools/build.sh --steamdeck
 
 `bash tools/build.sh --steamdeck --deploy` also tests and installs the result in
 `~/Downloads/VCSNative` on the host named `steamdeck`.
+
+## Game data on a separate drive
+
+Set `DataDirectory` under `[Game]` in `VCSNative.ini` to the directory on the
+SSD that contains `PSP_GAME/USRDIR`. Relative paths start at the executable
+directory. Leave the setting empty to use the adjacent `PSP_DATA` directory.
+The command-line option `--game-root` takes precedence over the INI. Saves
+remain in `SAVEDATA` beside the executable.
 
 ## Repository layout
 

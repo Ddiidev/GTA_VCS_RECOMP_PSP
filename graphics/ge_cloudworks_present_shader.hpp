@@ -57,8 +57,40 @@ PresentVertexOutput PresentVS(uint id : SV_VertexID) {
     else { o.position=float4(3,-1,0,1); o.uv=float2(2,1); }
     return o;
 }
+cbuffer PresentOptions : register(b1) {
+    uint ApplyFxaa;
+};
+float4 PresentSample(float2 uv) {
+    return CloudTexture0.SampleLevel(CloudSampler, uv, 0.0);
+}
+float PresentLuma(float3 rgb) {
+    return dot(rgb, float3(0.299, 0.587, 0.114));
+}
 float4 PresentPS(PresentVertexOutput i) : SV_TARGET {
-    return CloudTexture0.SampleLevel(CloudSampler, i.uv, 0.0);
+    const float4 center = PresentSample(i.uv);
+    if (ApplyFxaa == 0u) return center;
+
+    uint width, height;
+    CloudTexture0.GetDimensions(width, height);
+    const float2 texel = 1.0 / float2(width, height);
+    const float nw = PresentLuma(PresentSample(i.uv + texel * float2(-1, -1)).rgb);
+    const float ne = PresentLuma(PresentSample(i.uv + texel * float2( 1, -1)).rgb);
+    const float sw = PresentLuma(PresentSample(i.uv + texel * float2(-1,  1)).rgb);
+    const float se = PresentLuma(PresentSample(i.uv + texel * float2( 1,  1)).rgb);
+    const float minimum = min(PresentLuma(center.rgb), min(min(nw, ne), min(sw, se)));
+    const float maximum = max(PresentLuma(center.rgb), max(max(nw, ne), max(sw, se)));
+    if (maximum - minimum < max(0.0312, maximum * 0.125)) return center;
+
+    float2 direction = float2(ne + nw - se - sw, sw + nw - se - ne);
+    const float reduction = max((nw + ne + sw + se) * (0.25 / 8.0), 1.0 / 128.0);
+    direction = clamp(direction / (min(abs(direction.x), abs(direction.y)) + reduction),
+                      -8.0, 8.0) * texel;
+    const float3 inner = (PresentSample(i.uv - direction / 6.0).rgb +
+                          PresentSample(i.uv + direction / 6.0).rgb) * 0.5;
+    const float3 outer = inner * 0.5 + (PresentSample(i.uv - direction * 0.5).rgb +
+                                        PresentSample(i.uv + direction * 0.5).rgb) * 0.25;
+    const float luma = PresentLuma(outer);
+    return float4(luma < minimum || luma > maximum ? inner : outer, center.a);
 }
 
 static const float VC_HASH_MUL = 1332.03398875;

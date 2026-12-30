@@ -1,10 +1,11 @@
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace vcs {
-// std140 contract with ge_model.glsl. Snapshot per draw; never points at guest
-// memory. The backend supplies format[2], the byte offset in its raw buffer.
+// Uniform layout shared by Vulkan std140 and the DX12 constant buffer.
+// Snapshotted per draw. The backend supplies format[2], the raw byte offset.
 struct alignas(16) GeGpuModelLight {
     std::array<float, 4> vector{}, attenuation{}, spot{}, ambient{}, diffuse{}, specular{};
 };
@@ -18,4 +19,8 @@ struct alignas(16) GeGpuModelState {
 };
 static_assert(sizeof(GeGpuModelLight) == 96);
 static_assert(sizeof(GeGpuModelState) == 1056);
+static_assert(offsetof(GeGpuModelState, world) == 64);
+static_assert(offsetof(GeGpuModelState, bones) == 160);
+static_assert(offsetof(GeGpuModelState, base) == 544);
+static_assert(offsetof(GeGpuModelState, lights) == 672);
 } // namespace vcs

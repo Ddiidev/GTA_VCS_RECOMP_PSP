@@ -1,5 +1,6 @@
 #include "vcs_fps_overlay.hpp"
 
+#include "frame_cadence.hpp"
 #include "ge_gpu_backend.hpp"
 #include "vcs_config.hpp"
 
@@ -53,7 +54,7 @@ struct Glyph {
     std::array<std::uint8_t, 7> rows;
 };
 
-constexpr std::array<Glyph, 14> kGlyphs{{
+constexpr std::array<Glyph, 15> kGlyphs{{
     {'0', {0x0Eu, 0x11u, 0x13u, 0x15u, 0x19u, 0x11u, 0x0Eu}},
     {'1', {0x04u, 0x0Cu, 0x04u, 0x04u, 0x04u, 0x04u, 0x0Eu}},
     {'2', {0x0Eu, 0x11u, 0x01u, 0x02u, 0x04u, 0x08u, 0x1Fu}},
@@ -67,6 +68,7 @@ constexpr std::array<Glyph, 14> kGlyphs{{
     {'F', {0x1Fu, 0x10u, 0x10u, 0x1Eu, 0x10u, 0x10u, 0x10u}},
     {'P', {0x1Eu, 0x11u, 0x11u, 0x1Eu, 0x10u, 0x10u, 0x10u}},
     {'S', {0x0Fu, 0x10u, 0x10u, 0x0Eu, 0x01u, 0x01u, 0x1Eu}},
+    {'-', {0x00u, 0x00u, 0x00u, 0x0Eu, 0x00u, 0x00u, 0x00u}},
     {'.', {0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x0Cu, 0x0Cu}},
 }};
 
@@ -117,6 +119,9 @@ void fps_game_frame_reset() noexcept {
 }
 
 void fps_game_frame_completed() noexcept {
+    log_frame_cadence("game", "guest");
+    static const bool realtime_diagnostics = std::getenv("PSPRECOMP_REALTIME_SPEED_DIAG") != nullptr;
+    if (!enabled() && !realtime_diagnostics) return;
     const auto now = std::chrono::steady_clock::now();
     if (g_measurement_start.time_since_epoch().count() == 0) {
         g_measurement_start = now;
@@ -126,7 +131,7 @@ void fps_game_frame_completed() noexcept {
     const double seconds = std::chrono::duration<double>(now - g_measurement_start).count();
     if (seconds >= 2.0) {
         g_fps = static_cast<double>(g_measurement_frames) / seconds;
-        if (std::getenv("PSPRECOMP_REALTIME_SPEED_DIAG"))
+        if (realtime_diagnostics)
             std::fprintf(stderr, "[game-fps] fps=%.3f frames=%u seconds=%.3f source=guest-frame-completion\n",
                 g_fps, g_measurement_frames, seconds);
         g_measurement_frames = 0;

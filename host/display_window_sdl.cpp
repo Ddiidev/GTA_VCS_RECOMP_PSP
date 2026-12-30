@@ -2,6 +2,8 @@
 #include <SDL.h>
 
 #include "display_window.hpp"
+#include "frame_cadence.hpp"
+#include "vcs_camera_input.hpp"
 #include "vcs_config.hpp"
 #include "graphics_settings_sdl.hpp"
 #include "ge_gpu_backend.hpp"
@@ -153,7 +155,9 @@ void display_window_set_status(const char *status) {
 void display_window_set_aspect_lock(bool locked) noexcept { state().aspect_lock = locked; }
 
 void display_window_present_rgba(std::span<const std::byte> rgba,
-                                std::uint32_t width, std::uint32_t height) {
+                                std::uint32_t width, std::uint32_t height,
+                                std::span<const std::byte> midpoint) {
+    (void)midpoint;
     if (!display_window_enabled() || !width || !height ||
         rgba.size() < static_cast<std::size_t>(width) * height * 4u) return;
     display_window_start();
@@ -179,6 +183,7 @@ void display_window_present_rgba(std::span<const std::byte> rgba,
     SDL_RenderClear(s.renderer);
     SDL_RenderCopy(s.renderer, s.texture, nullptr, &destination);
     SDL_RenderPresent(s.renderer);
+    log_frame_cadence("present", "sdl-present");
 }
 
 void display_window_present(const psprecomp::GuestMemory &memory,
@@ -199,17 +204,31 @@ HostInputState display_window_input() {
     s.cached_at = now;
     HostInputState input{};
     constexpr std::pair<SDL_Scancode, std::uint32_t> bindings[]{
-        {SDL_SCANCODE_SPACE,0x4000}, {SDL_SCANCODE_LSHIFT,0x8000},
-        {SDL_SCANCODE_RSHIFT,0x8000}, {SDL_SCANCODE_F,0x1000},
-        {SDL_SCANCODE_RETURN,0x1000}, {SDL_SCANCODE_Q,0x80}, {SDL_SCANCODE_E,0x20},
-        {SDL_SCANCODE_H,0x100}, {SDL_SCANCODE_UP,0x10}, {SDL_SCANCODE_DOWN,0x40},
+        {SDL_SCANCODE_F,0x1000}, {SDL_SCANCODE_RETURN,0x1000},
+        {SDL_SCANCODE_LCTRL,0x2000}, {SDL_SCANCODE_V,0x1},
+        {SDL_SCANCODE_2,0x10}, {SDL_SCANCODE_KP_PLUS,0x10},
+        {SDL_SCANCODE_UP,0x10}, {SDL_SCANCODE_DOWN,0x40},
         {SDL_SCANCODE_LEFT,0x80}, {SDL_SCANCODE_RIGHT,0x20},
         {SDL_SCANCODE_ESCAPE,0x8}, {SDL_SCANCODE_TAB,0x1}};
     for (const auto &[key, button] : bindings) if (s.keys[key]) input.buttons |= button;
     if (s.mouse_buttons & SDL_BUTTON_LMASK) input.buttons |= 0x2000;
-    if (s.mouse_buttons & SDL_BUTTON_RMASK) input.buttons |= 0x200;
-    if (s.mouse_buttons & SDL_BUTTON_MMASK) input.buttons |= 0x100;
     const bool driving = vcs_player_in_vehicle();
+    if (driving) {
+        if (s.keys[SDL_SCANCODE_SPACE] || s.keys[SDL_SCANCODE_RCTRL]) input.buttons |= 0x200;
+        if (s.keys[SDL_SCANCODE_H] || s.keys[SDL_SCANCODE_CAPSLOCK]) input.buttons |= 0x40;
+        if (s.keys[SDL_SCANCODE_R]) input.buttons |= 0x80;
+        if (s.keys[SDL_SCANCODE_4]) input.buttons |= 0x20;
+    } else {
+        if (s.keys[SDL_SCANCODE_SPACE]) input.buttons |= 0x4000;
+        if (s.keys[SDL_SCANCODE_LSHIFT] || s.keys[SDL_SCANCODE_RSHIFT] || s.keys[SDL_SCANCODE_RCTRL])
+            input.buttons |= 0x8000;
+        if (s.keys[SDL_SCANCODE_Q]) input.buttons |= 0x80;
+        if (s.keys[SDL_SCANCODE_E]) input.buttons |= 0x20;
+        input.mouse_aim = (s.mouse_buttons & SDL_BUTTON_RMASK) || s.keys[SDL_SCANCODE_CAPSLOCK];
+        if (input.mouse_aim) input.buttons |= 0x240;
+        if ((s.mouse_buttons & SDL_BUTTON_MMASK) || s.keys[SDL_SCANCODE_1] || s.keys[SDL_SCANCODE_KP_1])
+            input.buttons |= 0x300;
+    }
     const int reach = s.keys[SDL_SCANCODE_LALT] ? 60 : 127;
     const int x = int(s.keys[SDL_SCANCODE_D]) - int(s.keys[SDL_SCANCODE_A]);
     const int y = driving ? int(s.keys[SDL_SCANCODE_DOWN]) - int(s.keys[SDL_SCANCODE_UP])
@@ -221,12 +240,10 @@ HostInputState display_window_input() {
     if (s.wheel) { s.wheel_button = s.wheel > 0 ? 0x80 : 0x20; s.wheel_polls = 4; s.wheel = 0; }
     if (s.wheel_polls > 0) { --s.wheel_polls; input.buttons |= s.wheel_button; }
     const auto &controls = vcs_configuration().controls;
-    const auto response = [&](int delta) {
-        const double scaled = std::abs(delta) * (controls.mouse_sensitivity / 12.0);
-        return static_cast<int>(std::lround((delta < 0 ? -127.0 : 127.0) * scaled / (scaled + 12.0)));
-    };
-    input.camera_x = response(s.mouse_x);
-    input.camera_y = response(-s.mouse_y) * (controls.invert_camera_y ? -1 : 1);
+    input.camera_x = vcs_mouse_camera_axis(s.mouse_x);
+    if (driving && input.camera_x == 0)
+        input.camera_x = 100 * (int(s.keys[SDL_SCANCODE_E]) - int(s.keys[SDL_SCANCODE_Q]));
+    input.camera_y = vcs_mouse_camera_axis(s.mouse_y) * (controls.invert_camera_y ? 1 : -1);
     s.mouse_x = s.mouse_y = 0;
     if (s.controller) {
         constexpr std::pair<SDL_GameControllerButton, std::uint32_t> buttons[]{
@@ -271,7 +288,7 @@ DisplayWindowSurface display_window_surface() {
     int width{}, height{}; SDL_GetWindowSize(s.window, &width, &height);
     return {nullptr, nullptr, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)};
 }
-bool display_window_graphics_panel(const ApplyGraphicsSettings &apply) {
+bool display_window_graphics_panel(const ApplyPauseSettings &apply, GuestPauseView) {
     auto &s = state();
     if (!s.window || !s.graphics_requested || s.closed) return false;
     const bool relative = SDL_GetRelativeMouseMode();
@@ -302,7 +319,7 @@ bool display_window_graphics_panel(const ApplyGraphicsSettings &apply) {
                 settings.fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) != 0) {
             error = SDL_GetError(); return false;
         }
-        if (apply(settings,error)) return true;
+        if (apply(settings, true, error)) return true;
         if (settings.fullscreen != old_fullscreen)
             SDL_SetWindowFullscreen(s.window,old_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
         return false;

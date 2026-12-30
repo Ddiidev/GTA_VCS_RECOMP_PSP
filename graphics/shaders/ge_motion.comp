@@ -1,0 +1,50 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D depthNow;
+layout(set = 0, binding = 1) uniform sampler2D depthPrevious;
+layout(set = 0, binding = 2) uniform sampler2D colorNow;
+layout(set = 0, binding = 3) uniform sampler2D colorPrevious;
+layout(set = 0, binding = 4, rg16f) uniform writeonly image2D motion;
+layout(set = 0, binding = 5, r8) uniform writeonly image2D bias;
+
+layout(push_constant) uniform Reprojection {
+    mat4 previousFromCurrent;
+    vec2 currentJitter;
+    vec2 previousJitter;
+    uint reset;
+} u;
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(motion);
+    if (any(greaterThanEqual(pixel, size))) return;
+
+    vec2 velocity = vec2(0);
+    float trustCurrent = 1.0;
+    float depth = texelFetch(depthNow, pixel, 0).r;
+    if (u.reset == 0u && depth > 0.0) {
+        vec2 uv = (vec2(pixel) + 0.5 - u.currentJitter) / vec2(size);
+        vec4 previous = u.previousFromCurrent * vec4(uv * 2.0 - 1.0, depth, 1.0);
+        if (previous.w > 0.000001) {
+            vec3 ndc = previous.xyz / previous.w;
+            vec2 previousUv = ndc.xy * 0.5 + 0.5;
+            vec2 historyUv = previousUv + u.previousJitter / vec2(size);
+            if (all(greaterThan(historyUv, vec2(0))) && all(lessThan(historyUv, vec2(1))) &&
+                ndc.z > 0.0 && ndc.z <= 1.0) {
+                velocity = (previousUv - uv) * vec2(size);
+                float lastDepth = texture(depthPrevious, historyUv).r;
+                vec3 a = texelFetch(colorNow, pixel, 0).rgb;
+                vec3 b = texture(colorPrevious, historyUv).rgb;
+                float appearance = max(abs(a.r - b.r), max(abs(a.g - b.g), abs(a.b - b.b)));
+                // Surface changes, moving geometry and newly exposed areas
+                // should depend on the current samples, even when an object
+                // has no persistent identity in the PSP command stream.
+                trustCurrent = max(smoothstep(0.006, 0.025, abs(lastDepth - ndc.z)),
+                                   smoothstep(0.10, 0.32, appearance));
+            }
+        }
+    }
+    imageStore(motion, pixel, vec4(velocity, 0, 0));
+    imageStore(bias, pixel, vec4(trustCurrent));
+}

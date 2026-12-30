@@ -13,8 +13,10 @@
 
 namespace vcs {
 GraphicsSettings graphics_settings_from(const VcsConfiguration &c) {
-    return {c.rendering, c.timing.frame_rate, c.display.fullscreen,
-            c.display.show_fps, c.texture_replacements, c.draw_distance};
+    return {c.rendering, false, false, c.timing.frame_rate, c.display.fullscreen,
+            c.display.show_fps, c.texture_replacements, c.draw_distance,
+            c.display.aspect_mode, c.display.upscale_filter, c.audio.volume,
+            c.controls.mouse_sensitivity, c.controls.invert_camera_y, c.display.resolution_mode};
 }
 VcsConfiguration graphics_configuration(const VcsConfiguration &base, const GraphicsSettings &s) {
     auto c = base;
@@ -24,6 +26,12 @@ VcsConfiguration graphics_configuration(const VcsConfiguration &base, const Grap
     c.display.show_fps = s.show_fps;
     c.texture_replacements = s.hd_textures;
     c.draw_distance = s.distance;
+    c.display.aspect_mode = s.aspect_mode;
+    c.display.upscale_filter = s.upscale_filter;
+    c.display.resolution_mode = s.resolution_mode;
+    c.audio.volume = s.volume;
+    c.controls.mouse_sensitivity = s.mouse_sensitivity;
+    c.controls.invert_camera_y = s.invert_camera_y;
     return c;
 }
 bool validate_graphics_settings(const GraphicsSettings &s, std::string &error) {
@@ -37,13 +45,36 @@ bool validate_graphics_settings(const GraphicsSettings &s, std::string &error) {
         error = "Internal resolution is outside the supported range.";
     else if (s.rendering.anisotropic_filtering < 1 || s.rendering.anisotropic_filtering > 16)
         error = "Anisotropic filtering must be between 1 and 16.";
+    else if (unsigned(s.rendering.fsr1) > unsigned(Fsr1Quality::UltraQuality) ||
+             unsigned(s.rendering.fsr_temporal) > unsigned(Fsr1Quality::UltraQuality))
+        error = "Unknown FSR quality mode.";
+    else if (unsigned(s.rendering.dlss) > unsigned(DlssQuality::UltraQuality))
+        error = "Unknown DLSS quality mode.";
+    else if (s.rendering.fsr1 != Fsr1Quality::Off && s.rendering.dlss != DlssQuality::Off)
+        error = "FSR 1 and DLSS cannot be enabled together.";
+    else if (int(s.rendering.fsr1 != Fsr1Quality::Off) +
+             int(s.rendering.fsr_temporal != Fsr1Quality::Off) +
+             int(s.rendering.dlss != DlssQuality::Off) > 1)
+        error = "Select one upscaler.";
+    else if (s.rendering.backend == RenderingBackend::DirectX12 &&
+             s.rendering.frame_generation && s.rendering.dx12_window_copy)
+        error = "O XeSS-FG requer a apresentação direta no DirectX 12.";
+    else if (s.rendering.backend == RenderingBackend::DirectX12 && s.rendering.dx12_window_copy &&
+             (s.rendering.smaa || s.rendering.fsr1 != Fsr1Quality::Off))
+        error = "FXAA e FSR 1 requerem a apresentação direta no DirectX 12.";
+    else if (s.rendering.backend == RenderingBackend::DirectX12 &&
+             s.rendering.frame_generation && s.rendering.fsr1 != Fsr1Quality::Off)
+        error = "XeSS-FG requer a cor da cena antes do HUD. Desative o FSR 1 no DirectX 12.";
     else if (unsigned(s.rendering.texture_filter) > 2 || unsigned(s.rendering.mipmapping) > 2 ||
-             unsigned(s.rendering.mipmap_filter) > 2 || unsigned(s.rendering.internal_resolution_mode) > 3)
+             unsigned(s.rendering.mipmap_filter) > 2 ||
+             unsigned(s.rendering.internal_resolution_mode) > unsigned(InternalResolutionMode::Hd720))
         error = "Unknown graphics mode.";
     else if (!std::isfinite(s.distance.world) || !std::isfinite(s.distance.lod) ||
              s.distance.world < kMinGraphicsDistance || s.distance.world > kMaxGraphicsDistance ||
              s.distance.lod < kMinGraphicsDistance || s.distance.lod > kMaxGraphicsDistance)
         error = "Far clip and Model LOD must be between 1x and 10x.";
+    else if (s.volume > 400 || s.mouse_sensitivity < 1 || s.mouse_sensitivity > 100)
+        error = "Audio volume or mouse sensitivity is outside the supported range.";
     return error.empty();
 }
 void graphics_preset(GraphicsSettings &s, unsigned preset) {
@@ -82,7 +113,13 @@ bool save_graphics_settings(const std::filesystem::path &path, const GraphicsSet
         const char *mipfilters[]{"Game", "Nearest", "Linear"};
         using Values = std::map<std::string, std::string>;
         std::map<std::string, Values> values{
-            {"display", {{"fullscreen",bool_text(s.fullscreen)}, {"showfps",bool_text(s.show_fps)}}},
+            {"display", {{"fullscreen",bool_text(s.fullscreen)}, {"showfps",bool_text(s.show_fps)},
+                {"resolutionmode",display_resolution_mode_name(s.resolution_mode)},
+                {"aspectratio",s.aspect_mode == DisplayAspectMode::Preserve ? "Preserve" : "Stretch"},
+                {"upscalefilter",s.upscale_filter == DisplayUpscaleFilter::Bilinear ? "Bilinear" : "Nearest"}}},
+            {"audio", {{"volume",std::to_string(s.volume)}}},
+            {"controls", {{"mousesensitivity",std::to_string(s.mouse_sensitivity)},
+                {"invertcameray",bool_text(s.invert_camera_y)}}},
             {"rendering", {{"internalresolutionmode",internal_resolution_mode_name(s.rendering.internal_resolution_mode)},
                 {"internalscale",std::to_string(s.rendering.internal_scale)},
                 {"internalwidth",std::to_string(s.rendering.internal_width)},
@@ -90,6 +127,12 @@ bool save_graphics_settings(const std::filesystem::path &path, const GraphicsSet
                 {"texturefilter",filters[unsigned(s.rendering.texture_filter)]},
                 {"mipmapping",mips[unsigned(s.rendering.mipmapping)]},
                 {"mipmapfilter",mipfilters[unsigned(s.rendering.mipmap_filter)]},
+                {"fxaa",bool_text(s.rendering.smaa)},
+                {"fsr1",fsr1_quality_name(s.rendering.fsr1)},
+                {"fsrtemporal",fsr1_quality_name(s.rendering.fsr_temporal)},
+                {"dlss",dlss_quality_name(s.rendering.dlss)},
+                {"framegeneration",bool_text(s.rendering.frame_generation)},
+                {"dx12windowcopy",bool_text(s.rendering.dx12_window_copy)},
                 {"anisotropicfiltering",std::to_string(s.rendering.anisotropic_filtering)}}},
             {"timing", {{"framerate",s.frame_rate ? std::to_string(s.frame_rate) : "Uncapped"}}},
             {"textures", {{"enabled",bool_text(s.hd_textures)}}},
@@ -107,10 +150,17 @@ bool save_graphics_settings(const std::filesystem::path &path, const GraphicsSet
                 const auto equal = line.find('=');
                 if (equal != std::string::npos) {
                     auto key = lower_trim(line.substr(0, equal));
+                    if (section == "display") {
+                        if (key == "fpscounter") key = "showfps";
+                        if (key == "resolution") key = "resolutionmode";
+                        if (key == "aspectmode") key = "aspectratio";
+                        if (key == "filter") key = "upscalefilter";
+                    }
                     if (section == "rendering") {
                         if (key == "internalmode") key = "internalresolutionmode";
                         if (key == "scale") key = "internalscale";
                         if (key == "anisotropy") key = "anisotropicfiltering";
+                        if (key == "smaa" || key == "antialiasing") key = "fxaa";
                     }
                     if (auto group = values.find(section); group != values.end()) {
                         if (auto item = group->second.find(key); item != group->second.end()) {
@@ -125,6 +175,8 @@ bool save_graphics_settings(const std::filesystem::path &path, const GraphicsSet
             output << line << '\n';
         }
         if (input.bad()) throw std::runtime_error("Cannot read the current INI.");
+        // Windows cannot replace a file while this read handle is still open.
+        if (input.is_open()) input.close();
         for (const auto &[section, keys] : missing) {
             if (keys.empty()) continue;
             output << '\n' << '[' << section << "]\n";
@@ -191,7 +243,4 @@ void generate_graphics_mipmaps(std::vector<std::byte> &pixels, std::uint32_t wid
         previous = next; next += std::size_t(w) * h * 4; width = w; height = h; ++levels;
     }
 }
-#if defined(_WIN32)
-bool display_window_graphics_panel(const ApplyGraphicsSettings &) { return false; }
-#endif
 } // namespace vcs

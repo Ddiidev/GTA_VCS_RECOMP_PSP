@@ -4,29 +4,23 @@
 
 namespace vcs {
 
-// The second analog stick the PSP does not have.
-//
-// VCS reads its camera axes through two pad calls, and the PSP pad has one
-// stick, so there is no register a mouse or a right stick could arrive in.
-// ThirteenAG's WidescreenFixesPack solves this on real hardware by rewriting
-// those two calls in the game's code (the DualAnalogPatch, itself after
-// TheFloW's remastered controls); this port does the same thing in the AOT
-// output, in generated_unit_0098.cpp around 0x0898E098.
-//
-// Kept in its own header so the one edit inside generated/ stays a pair of
-// small, obvious calls rather than anything that has to be understood.
+// Mouse and right-stick axes for the game's camera and aiming accessors.
+// The European build registers those overrides in vcs_pc_input_patch.cpp.
 [[nodiscard]] bool vcs_camera_hook_enabled() noexcept;
 
-// -127..127, zero at rest, in the same units the pad axis they replace used.
+// In guest camera units, zero at rest. The mouse can exceed a stick's range.
 [[nodiscard]] int vcs_camera_axis_x() noexcept;
 [[nodiscard]] int vcs_camera_axis_y() noexcept;
+[[nodiscard]] int vcs_mouse_camera_axis(double delta) noexcept;
+// Zero while released, a new ID for each press.
+[[nodiscard]] std::uint32_t vcs_mouse_aim_session() noexcept;
 
 // Configured outdoor follow-ped upper pitch, converted from INI degrees to
 // radians for the guest camera routine.
 [[nodiscard]] float vcs_ped_camera_up_limit_radians() noexcept;
 
 // Called once per controller poll with the host's mouse and right stick.
-void vcs_camera_set_axes(int x, int y) noexcept;
+void vcs_camera_set_axes(int x, int y, bool mouse_aim = false) noexcept;
 
 // Diagnostic for the stall at full upward pitch.
 //

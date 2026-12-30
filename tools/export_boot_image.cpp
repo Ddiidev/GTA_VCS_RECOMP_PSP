@@ -8,14 +8,19 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <string>
 #include <vector>
 
 int main(int argc, char **argv) {
     try {
-        if (argc != 3) throw psprecomp::Error("Usage: vcs_export_boot_image <original ELF> <output directory>");
-        constexpr auto expected = "fee2e86c7fe457ab6da463d9fdc16f156a0900adcdaa2fd260206c11907c5d65";
+        if (argc < 3 || argc > 5)
+            throw psprecomp::Error("Usage: vcs_export_boot_image <original ELF> <output directory> [expected sha256] [game label]");
+        const std::string expected = argc >= 4
+            ? argv[3]
+            : "fee2e86c7fe457ab6da463d9fdc16f156a0900adcdaa2fd260206c11907c5d65";
+        const std::string game = argc >= 5 ? argv[4] : "ULUS10160 1.03";
         if (psprecomp::sha256_file(argv[1]) != expected)
-            throw psprecomp::Error("Expected the original ULUS10160 1.03 executable matching game/generated");
+            throw psprecomp::Error("Executable does not match the expected revision");
         const auto elf = psprecomp::Elf32Image::from_file(argv[1]);
         psprecomp::GuestMemory memory(32u * 1024u * 1024u);
         const auto reloc = elf.load_and_relocate(memory, psprecomp::kDefaultPspUserLoadBase);
@@ -45,7 +50,7 @@ int main(int argc, char **argv) {
         data.close();
         std::ofstream manifest(output / "metadata.json");
         manifest.exceptions(std::ios::badbit | std::ios::failbit);
-        manifest << "{\n  \"format_version\": 1,\n  \"game\": \"ULUS10160 1.03\",\n"
+        manifest << "{\n  \"format_version\": 1,\n  \"game\": \"" << game << "\",\n"
                  << "  \"source_sha256\": \"" << expected << "\",\n"
                  << "  \"image_sha256\": \"" << psprecomp::sha256_file(blob) << "\",\n"
                  << "  \"load_address\": " << first << ",\n"

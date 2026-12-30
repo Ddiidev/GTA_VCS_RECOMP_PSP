@@ -1,26 +1,43 @@
 #include "ge_gpu_backend.hpp"
+#include "frame_cadence.hpp"
+#include "dx12_ge_model_shader.hpp"
 #include "ge_cloud_camera_math.hpp"
 #include "ge_cloudworks_present_shader.hpp"
+#include "ge_temporal_math.hpp"
+#include "dx12_temporal_shader.hpp"
+#include "dx12_dlss_bridge.hpp"
+#include "dx12_frame_generation.hpp"
+#include "dx12_texture_reserve.hpp"
+#include "psprecomp/guest_memory.hpp"
 #include "vcs_config.hpp"
+#include "texture_replacements.hpp"
 #include "vcs_runtime_log.hpp"
+#define XXH_INLINE_ALL
+#include "../third_party/xxhash/xxhash.h"
 
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <iterator>
 #include <span>
 #include <sstream>
+#include <utility>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #if defined(_WIN32)
+#include "dx12_fsr.hpp"
+#include "dx12_fsr_shader.hpp"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -32,6 +49,7 @@
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#include "dx12_xess_fg_bridge.hpp"
 #endif
 
 namespace vcs {
@@ -43,20 +61,64 @@ using Microsoft::WRL::ComPtr;
 constexpr std::uint32_t kReferenceWidth = 480u;
 constexpr std::uint32_t kReferenceHeight = 272u;
 constexpr std::size_t kGeometryUploadCapacity = 64u * 1024u * 1024u;
+constexpr std::size_t align_geometry_upload(std::size_t bytes, std::size_t alignment) noexcept {
+    return (bytes + alignment - 1u) & ~(alignment - 1u);
+}
+
+constexpr std::size_t kRawModelConstantStride = align_geometry_upload(
+    sizeof(GeGpuModelState), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+struct GeometryUploadLayout {
+    std::size_t packed_offset;
+    std::size_t raw_offset;
+    std::size_t index_offset;
+    std::size_t model_constants_offset;
+    std::size_t total_bytes;
+};
+
+constexpr GeometryUploadLayout geometry_upload_layout(std::size_t vertex_bytes,
+    std::size_t packed_bytes, std::size_t raw_bytes, std::size_t index_bytes,
+    std::size_t raw_draw_count) noexcept {
+    const auto packed_offset = align_geometry_upload(vertex_bytes, 4u);
+    const auto raw_offset = align_geometry_upload(packed_offset + packed_bytes,
+        raw_bytes == 0u ? 4u : D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT);
+    const auto index_offset = align_geometry_upload(raw_offset + raw_bytes, 4u);
+    const auto index_end = index_offset + index_bytes;
+    const auto model_constants_offset = raw_draw_count == 0u ? index_end :
+        align_geometry_upload(index_end, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+    return {packed_offset, raw_offset, index_offset, model_constants_offset,
+            model_constants_offset + raw_draw_count * kRawModelConstantStride};
+}
 // Stage 45.2: persistent per-frame texture upload arena. The 44.7 path created,
 // mapped and destroyed one committed upload resource for every decoded texture.
 // Streaming bursts therefore paid kernel/D3D12 allocation overhead on the hot GE
 // thread even though the bytes live only until the frame fence completes. Keep a
 // mapped arena per frame slot instead; fence-slot reuse makes it safe without any
 // extra synchronization. Oversized bursts retain a committed-resource fallback.
-constexpr std::size_t kTextureUploadCapacity = 32u * 1024u * 1024u;
+constexpr std::size_t kHdUploadPerFrame = 8u * 1024u * 1024u;
+constexpr std::size_t kTextureUploadCapacity = 2u * kHdUploadPerFrame;
+constexpr UINT64 kTextureHeapPageSize = 4ull * 1024u * 1024u;
+constexpr std::size_t kMaxTextureHeapPages = 192u;
+constexpr std::size_t kHdImagesPerFrame = 6u;
+constexpr auto kHdPromotionWindow = std::chrono::milliseconds(2);
+constexpr std::uint64_t kHdVramHeadroom = 64ull * 1024u * 1024u;
 constexpr DXGI_FORMAT kColorFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
 constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_D32_FLOAT;
 constexpr DXGI_FORMAT kCloudFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 constexpr UINT kFrameCount = 2u;
 constexpr UINT kSrvCapacity = 65536u;
+constexpr UINT kRawModelDescriptorsPerFrame = 4096u * 2u;
+constexpr UINT kSrvHeapCapacity = kSrvCapacity + kFrameCount * kRawModelDescriptorsPerFrame;
 constexpr UINT kSamplerCapacity = 128u;
 constexpr UINT kFramebufferTargetCapacity = 256u;
+constexpr std::uint32_t kVcsWorldFramebuffer = 0x00088000u;
+constexpr std::uint32_t kVcsComposedFramebuffer = 0x00178000u;
+
+bool raw_model_requested() noexcept {
+    const char *value = std::getenv("PSPRECOMP_GE_GPU_RAW_MODEL");
+    return value != nullptr ? std::strcmp(value, "1") == 0
+                            : vcs_configuration().rendering.performance_tuning;
+}
 
 struct Dx12Batch {
     GeGpuDrawDescriptor draw{};
@@ -68,6 +130,14 @@ struct Dx12Batch {
     // Dominant VCS 0x000115 stream kept in its original 10-byte PSP encoding.
     // A separate IA layout/VS decodes UV/5551/s16 directly on the GPU.
     bool packed_0115{};
+    // Raw model records are kept in the same fence-scoped frame upload arena as
+    // the ordinary and packed vertex streams. The shader-facing model state is
+    // copied by value at submission time, so no guest pointer survives the draw.
+    bool raw_model{};
+    std::uint32_t first_raw_byte{};
+    std::uint32_t raw_stride{};
+    std::uint32_t raw_descriptor_index{};
+    std::uint32_t raw_model_slot{};
     std::uint32_t logical_draw_count{1u};
     bool framebuffer_feedback{};
     std::uint32_t feedback_address{};
@@ -132,6 +202,7 @@ struct CloudCameraCandidate {
     std::uint32_t target{};
     std::uint64_t weight{};
     std::uint64_t occluding_weight{};
+    std::array<float, 2> depth_viewport{};
 };
 
 struct CloudShaderConstants {
@@ -157,6 +228,16 @@ struct CloudTemporalConstants {
 };
 static_assert(sizeof(CloudTemporalConstants) == 20u * sizeof(std::uint32_t));
 
+struct Dx12TextureHeapPage {
+    ComPtr<ID3D12Heap> heap;
+    UINT64 cursor{};
+};
+
+struct Dx12TransientResource {
+    std::shared_ptr<Dx12TextureHeapPage> heap_page;
+    ComPtr<ID3D12Resource> resource;
+};
+
 struct Dx12FrameResources {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12Resource> upload_buffer;
@@ -165,11 +246,17 @@ struct Dx12FrameResources {
     std::byte *mapped_texture_upload{};
     std::size_t texture_upload_cursor{};
     UINT64 fence_value{};
-    std::vector<ComPtr<ID3D12Resource>> transient_resources;
+    ComPtr<ID3D12QueryHeap> gpu_timestamp_queries;
+    ComPtr<ID3D12Resource> gpu_timestamp_readback;
+    std::uint64_t gpu_timestamp_vblank{};
+    bool gpu_timestamp_pending{};
+    std::vector<Dx12TransientResource> transient_resources;
+    UINT raw_model_descriptor_cursor{};
 };
 
 struct Dx12Texture {
     GeGpuDrawDescriptor descriptor{};
+    std::shared_ptr<Dx12TextureHeapPage> heap_page;
     ComPtr<ID3D12Resource> image;
     ComPtr<ID3D12Resource> pending_upload;
     std::uint32_t width{};
@@ -180,11 +267,21 @@ struct Dx12Texture {
     std::uint64_t checksum{};
     std::uint64_t signature_epoch{};
     std::uint64_t last_used_epoch{};
+    std::uint64_t replacement_retry_epoch{};
+    std::uint64_t pending_replacement{};
+    std::size_t byte_size{};
     std::vector<std::byte> rgba8;
+    TextureReplacement replacement;
+    std::span<const std::byte> pixels() const noexcept {
+        return replacement ? replacement.pixels : std::span<const std::byte>(rgba8);
+    }
+    bool upload_recorded{};
 };
 
 struct Dx12FramebufferTarget {
     std::uint32_t address{};
+    std::uint32_t width{};
+    std::uint32_t height{};
     // Logical PSP coordinate/texture extent represented by this target. The
     // Stage 44.6 backend treated every target as 480x272 even though VCS uses
     // larger offscreen surfaces (the world surface is sampled back through a
@@ -203,6 +300,7 @@ struct Dx12FramebufferTarget {
     std::uint32_t dsv_index{};
     std::uint32_t srv_index{};
     std::uint32_t feedback_srv_index{};
+    std::uint32_t depth_srv_index{};
     D3D12_RESOURCE_STATES color_state{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
     D3D12_RESOURCE_STATES msaa_state{D3D12_RESOURCE_STATE_RENDER_TARGET};
     D3D12_RESOURCE_STATES feedback_state{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
@@ -223,18 +321,135 @@ struct CloudRenderTarget {
     D3D12_RESOURCE_STATES state{D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
 };
 
+struct Dx12TemporalInputs {
+    bool enabled{};
+    bool diagnostic{};
+    DlssQuality dlss_quality{DlssQuality::Off};
+    Fsr1Quality fsr_quality{Fsr1Quality::Off};
+    Dx12Fsr fsr;
+    std::chrono::steady_clock::time_point last_evaluation{};
+    ComPtr<ID3D12PipelineState> pipeline;
+    ComPtr<ID3D12RootSignature> resolve_root;
+    ComPtr<ID3D12PipelineState> resolve_pipeline;
+    Dx12FramebufferTarget composed_world;
+    CloudRenderTarget motion;
+    CloudRenderTarget depth;
+    GeTemporalMatrix previous_world_to_clip{};
+    std::array<float, 3> previous_position{};
+    std::array<float, 3> previous_forward{};
+    std::uint64_t epoch{};
+    std::uint32_t logical_width{};
+    std::uint32_t logical_height{};
+    ComPtr<ID3D12Resource> probe;
+    std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 2> footprint{};
+    UINT64 probe_bytes{};
+    std::uint64_t scene_frames{};
+    bool probe_reset{};
+    HMODULE dlss_module{};
+    Dx12DlssInitialize dlss_initialize{};
+    void *dlss_context{};
+    Dx12DlssEvaluate dlss_evaluate{};
+    Dx12DlssReleaseFeature dlss_release_feature{};
+    Dx12DlssShutdown dlss_shutdown{};
+    Dx12DlssShutdown dlss_close_process{};
+    ComPtr<ID3D12Resource> upscale_output;
+    std::uint32_t upscale_output_srv{};
+    ComPtr<ID3D12Resource> upscale_probe;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT upscale_footprint{};
+    UINT64 upscale_probe_bytes{};
+    std::uint32_t upscale_output_width{};
+    std::uint32_t upscale_output_height{};
+    std::uint64_t upscale_frames{};
+    std::uint64_t upscale_composed_frames{};
+
+    bool reconstructing() const {
+        return dlss_quality != DlssQuality::Off || fsr_quality != Fsr1Quality::Off;
+    }
+
+    const char *upscaler_name() const {
+        return fsr_quality != Fsr1Quality::Off ? "FSR temporal" : "DLSS";
+    }
+};
+
+struct Dx12XeFg {
+    HMODULE module{};
+    void *context{};
+    Dx12XeFgOpen open{};
+    Dx12XeFgCreateSwapchain create_swapchain{};
+    Dx12XeFgBegin begin{};
+    Dx12XeFgTag tag{};
+    Dx12XeFgBeforePresent before_present{};
+    Dx12XeFgAfterPresent after_present{};
+    Dx12XeFgClose close{};
+    bool available{};
+    bool requested{};
+    bool proxy_active{};
+    bool composite_ready{};
+    std::uint64_t world_epoch{};
+    std::uint64_t last_tagged_world{};
+    std::uint64_t input_world{};
+    bool reset_world{};
+    bool reset_inputs{};
+    bool scene_upscaled{};
+    CloudCameraCandidate camera{};
+    std::array<float, 2> world_jitter{};
+    std::array<float, 2> input_jitter{};
+    GeTemporalMatrix input_view{};
+    GeTemporalMatrix input_projection{};
+    ComPtr<ID3D12PipelineState> inputs_pipeline;
+    ComPtr<ID3D12PipelineState> color_pipeline;
+    CloudRenderTarget scene_color;
+    CloudRenderTarget motion;
+    CloudRenderTarget depth;
+    CloudRenderTarget color;
+    PresentationRectangle region{};
+    std::chrono::steady_clock::time_point last_present{};
+};
+
+struct Dx12DlssFg {
+    bool supported{};
+    bool requested{};
+    bool logged_unavailable{};
+    Dx12DlssFgSupported query_supported{};
+    Dx12DlssFgInitialize initialize{};
+    Dx12DlssFgEvaluate evaluate{};
+    Dx12DlssFgShutdown shutdown{};
+    Dx12DlssFgShutdown close_process{};
+    void *context{};
+    ComPtr<ID3D12Resource> real_backbuffer;
+    std::uint32_t real_rtv_index{};
+    UINT real_width{};
+    UINT real_height{};
+    ComPtr<ID3D12Resource> interp_backbuffer;
+    UINT interp_width{};
+    UINT interp_height{};
+    ComPtr<ID3D12Resource> disable_flag;
+    UINT64 copy_fence_value{};
+    std::uint64_t frame_id{1u};
+    std::uint64_t last_tagged_world{};
+};
+
 struct Dx12GeState {
     GeGpuBackendReport report{};
     bool enabled{};
     std::uint32_t display_framebuffer{};
     std::uint32_t target_width{480u};
     std::uint32_t target_height{272u};
+    std::uint32_t composition_width{480u};
+    std::uint32_t composition_height{272u};
+    std::uint32_t world_canvas_width{480u};
+    std::uint32_t world_canvas_height{272u};
+    std::uint32_t composed_canvas_width{480u};
+    std::uint32_t composed_canvas_height{272u};
     UINT sample_count{1u};
     UINT sample_quality{};
     DXGI_FORMAT depth_format{kDepthFormat};
     std::uint32_t depth_bits{32u};
     std::vector<Dx12UploadVertex> vertices;
     std::vector<std::byte> packed_0115_vertices;
+    std::vector<std::byte> raw_model_vertices;
+    std::vector<GeGpuModelState> raw_model_states;
+    std::size_t raw_model_draw_count{};
     std::vector<std::uint32_t> indices;
     std::vector<Dx12Batch> batches;
     std::vector<CloudCameraCandidate> cloud_cameras;
@@ -264,20 +479,30 @@ struct Dx12GeState {
     UINT next_sampler{1u};
     std::unordered_map<std::uint32_t, Dx12FramebufferTarget> frame_targets;
     ComPtr<ID3D12Resource> readback_buffer;
+    ComPtr<ID3D12Resource> published_readback_buffer;
+    std::span<const std::byte> published_readback_rgba;
+    UINT64 published_readback_capacity{};
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT readback_footprint{};
-    UINT readback_rows{};
-    UINT64 readback_row_size{};
     UINT64 readback_bytes{};
+    UINT64 readback_capacity{};
+    UINT64 pending_readback_fence{};
+    std::uint64_t pending_readback_vblank{};
+    std::uint32_t pending_readback_target{};
+    std::uint64_t busy_readback_intervals{};
     ComPtr<ID3D12Fence> fence;
     HANDLE fence_event{};
     UINT64 next_fence{1u};
+    UINT64 gpu_timestamp_frequency{};
     ComPtr<ID3D12RootSignature> root_signature;
     ComPtr<ID3D12RootSignature> cloud_root_signature;
     ComPtr<ID3DBlob> vertex_shader;
     ComPtr<ID3DBlob> packed_0115_vertex_shader;
+    ComPtr<ID3DBlob> raw_model_vertex_shader;
     ComPtr<ID3DBlob> pixel_shader;
     std::unordered_map<std::uint64_t, ComPtr<ID3D12PipelineState>> pipelines;
     std::unordered_map<std::uint64_t, Dx12Texture> textures;
+    // A changing PSP palette can resolve to the same immutable HD file.
+    std::unordered_map<std::uint64_t, std::uint64_t> replacement_keys;
     // Hot draw streams reuse the same texture for long runs. Avoid repeating an
     // unordered_map probe in texture_available() and again while recording the
     // same batch sequence. unordered_map node addresses survive rehash; the
@@ -285,12 +510,26 @@ struct Dx12GeState {
     std::uint64_t last_texture_lookup_key{};
     Dx12Texture *last_texture_lookup{};
     std::vector<std::uint64_t> pending_texture_keys;
+    std::vector<std::shared_ptr<Dx12TextureHeapPage>> texture_heap_pages;
+    std::array<std::vector<Dx12TransientResource>, dx12_reserve_shapes.size()> texture_reserve;
+    std::uint32_t texture_reserve_hits{};
+    std::uint64_t placed_texture_creates{};
+    std::uint64_t texture_heap_resets{};
+    bool texture_heap_pool_enabled{};
+    std::size_t texture_heap_page_limit{kMaxTextureHeapPages};
+    bool texture_heap_reuse_blocked{};
+    bool raw_model_enabled{};
     std::vector<std::uint32_t> free_texture_srvs;
     std::vector<Dx12RetiredSrv> retired_texture_srvs;
     std::unordered_map<std::uint64_t, std::uint32_t> sampler_cache;
     std::unordered_set<std::uint32_t> known_frame_targets;
     std::uint32_t last_registered_framebuffer_target{0xFFFFFFFFu};
     std::uint64_t texture_cache_bytes{};
+    std::uint64_t hd_upload_bytes{};
+    std::uint32_t hd_upload_count{};
+    std::chrono::steady_clock::time_point hd_first_promotion{};
+    std::uint64_t hd_vram_remaining{UINT64_MAX};
+    std::uint64_t hd_next_budget_query{};
     std::uint64_t frame_epoch{1u};
 
     ComPtr<IDXGISwapChain3> swapchain;
@@ -300,6 +539,13 @@ struct Dx12GeState {
     std::uint32_t swap_width{};
     std::uint32_t swap_height{};
     ComPtr<ID3D12PipelineState> present_pipeline;
+    ComPtr<ID3D12PipelineState> fsr_easu_pipeline;
+    ComPtr<ID3D12PipelineState> fsr_rcas_pipeline;
+    CloudRenderTarget fsr_easu_target;
+    Dx12TemporalInputs temporal;
+    Dx12XeFg xefg;
+    Dx12DlssFg dlss_fg;
+    bool fsr_target_failed{};
     ComPtr<ID3D12PipelineState> cloud_target_pipeline;
     ComPtr<ID3D12PipelineState> cloud_resolve_pipeline;
     ComPtr<ID3D12PipelineState> cloud_composite_pipeline;
@@ -320,9 +566,14 @@ struct Dx12GeState {
     std::uint32_t presented_framebuffer{};
     std::uint32_t missed_display_intervals{};
     bool swapchain_tearing{};
+    bool nonblocking_present{};
     HWND native_window{};
     bool readback_enabled{};
+    bool asynchronous_window_copy{};
+    bool use_window_copy{};
+    bool menu_readback{};
     bool texture_upload_ring_enabled{true};
+    bool async_hd_textures{};
     std::string adapter_name;
 };
 
@@ -331,9 +582,89 @@ Dx12GeState &state() {
     return s;
 }
 
+bool query_local_video_memory(const Dx12GeState &s, DXGI_QUERY_VIDEO_MEMORY_INFO &memory) noexcept {
+    ComPtr<IDXGIAdapter3> adapter;
+    return s.adapter && SUCCEEDED(s.adapter.As(&adapter)) &&
+        SUCCEEDED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory));
+}
+
 std::uint64_t hash_mix(std::uint64_t hash, std::uint64_t value) noexcept {
     hash ^= value + 0x9E3779B97F4A7C15ull + (hash << 6u) + (hash >> 2u);
     return hash;
+}
+
+struct Dx12PerfScope {
+    using Clock = std::chrono::steady_clock;
+    std::uint64_t &calls;
+    std::uint64_t &nanoseconds;
+    Clock::time_point start;
+
+    Dx12PerfScope(std::uint64_t &count, std::uint64_t &total)
+        : calls(count), nanoseconds(total), start(timing_enabled() ? Clock::now() : Clock::time_point{}) {}
+
+    ~Dx12PerfScope() {
+        if (!timing_enabled()) return;
+        ++calls;
+        nanoseconds += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    }
+
+    static bool timing_enabled() noexcept {
+        static const bool active = [] {
+            const char *value = std::getenv("PSPRECOMP_GPU_TIMING_DIAG");
+            return value && *value && std::strcmp(value, "0") != 0;
+        }();
+        return active;
+    }
+};
+
+constexpr UINT kGpuTimestampCount = 2u;
+constexpr SIZE_T kGpuTimestampBytes = kGpuTimestampCount * sizeof(UINT64);
+
+bool initialize_gpu_execution_timing(Dx12GeState &s, D3D12_RESOURCE_DESC buffer) noexcept {
+    UINT64 frequency = 0u;
+    if (FAILED(s.queue->GetTimestampFrequency(&frequency)) || frequency == 0u) return false;
+
+    D3D12_QUERY_HEAP_DESC queries{};
+    queries.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    queries.Count = kGpuTimestampCount;
+    D3D12_HEAP_PROPERTIES readback_heap{};
+    readback_heap.Type = D3D12_HEAP_TYPE_READBACK;
+    buffer.Width = kGpuTimestampBytes;
+    for (Dx12FrameResources &frame : s.frames) {
+        if (FAILED(s.device->CreateQueryHeap(&queries, IID_PPV_ARGS(&frame.gpu_timestamp_queries))) ||
+            FAILED(s.device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                       D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&frame.gpu_timestamp_readback)))) {
+            for (Dx12FrameResources &incomplete : s.frames) {
+                incomplete.gpu_timestamp_queries.Reset();
+                incomplete.gpu_timestamp_readback.Reset();
+            }
+            return false;
+        }
+    }
+    s.gpu_timestamp_frequency = frequency;
+    return true;
+}
+
+void log_completed_gpu_execution(Dx12GeState &s, Dx12FrameResources &frame) noexcept {
+    if (!frame.gpu_timestamp_pending) return;
+    const UINT64 completed = s.fence->GetCompletedValue();
+    if (completed < frame.fence_value) return;
+    frame.gpu_timestamp_pending = false;
+    if (completed == UINT64_MAX) return; // Device removal does not complete the query.
+
+    const D3D12_RANGE read_range{0u, kGpuTimestampBytes};
+    void *mapped = nullptr;
+    if (FAILED(frame.gpu_timestamp_readback->Map(0u, &read_range, &mapped))) return;
+    std::array<UINT64, kGpuTimestampCount> timestamps{};
+    if (mapped != nullptr) std::memcpy(timestamps.data(), mapped, kGpuTimestampBytes);
+    const D3D12_RANGE no_write{0u, 0u};
+    frame.gpu_timestamp_readback->Unmap(0u, &no_write);
+    if (timestamps[1] <= timestamps[0]) return;
+
+    const double duration_us = static_cast<double>(timestamps[1] - timestamps[0]) * 1'000'000.0 /
+                               static_cast<double>(s.gpu_timestamp_frequency);
+    write_frame_diagnostic("[gpu-execution] vblank=%llu duration_us=%.0f\n",
+                           static_cast<unsigned long long>(frame.gpu_timestamp_vblank), duration_us);
 }
 
 std::uint64_t texture_key(const GeGpuDrawDescriptor &draw) noexcept {
@@ -412,6 +743,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE sampler_gpu(Dx12GeState &s, UINT index) noexcept {
 void reap_retired_texture_srvs(Dx12GeState &s) noexcept {
     if (!s.fence || s.retired_texture_srvs.empty()) return;
     const UINT64 completed = s.fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return;
     std::size_t write = 0u;
     for (std::size_t i = 0u; i < s.retired_texture_srvs.size(); ++i) {
         const Dx12RetiredSrv retired = s.retired_texture_srvs[i];
@@ -442,25 +774,27 @@ void retire_texture_srv(Dx12GeState &s, std::uint32_t index) noexcept {
     UINT64 retire_after = 0u;
     for (const Dx12FrameResources &frame : s.frames)
         retire_after = std::max(retire_after, frame.fence_value);
-    if (!s.fence || retire_after == 0u || s.fence->GetCompletedValue() >= retire_after)
+    const UINT64 completed = s.fence ? s.fence->GetCompletedValue() : 0u;
+    if (!s.fence || retire_after == 0u || (completed != UINT64_MAX && completed >= retire_after))
         s.free_texture_srvs.push_back(index);
     else
         s.retired_texture_srvs.push_back({index, retire_after});
+}
+
+std::uint32_t allocate_target_srv(Dx12GeState &s) noexcept {
+    return allocate_texture_srv(s);
+}
+
+void recycle_target_srv_idle(Dx12GeState &s, std::uint32_t &index) noexcept {
+    if (index == 0u) return;
+    s.free_texture_srvs.push_back(index);
+    index = 0u;
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE swap_rtv(Dx12GeState &s, UINT index) noexcept {
     D3D12_CPU_DESCRIPTOR_HANDLE h = s.swap_rtv_heap->GetCPUDescriptorHandleForHeapStart();
     h.ptr += static_cast<SIZE_T>(index) * s.swap_rtv_stride;
     return h;
-}
-
-std::uint64_t fnv1a64(std::span<const std::byte> bytes) noexcept {
-    std::uint64_t hash = 1469598103934665603ull;
-    for (const std::byte b : bytes) {
-        hash ^= static_cast<std::uint8_t>(b);
-        hash *= 1099511628211ull;
-    }
-    return hash;
 }
 
 std::uint32_t packed_texture_control(const GeGpuDrawDescriptor &draw, bool enabled) noexcept {
@@ -494,15 +828,23 @@ Dx12UploadVertex make_upload_vertex(const GeGpuVertex &source) noexcept {
             source.fog_factor, source.q};
 }
 
-bool native_indexed_draw_enabled() noexcept {
-    static const bool enabled = [] {
+bool use_native_indices(std::size_t vertex_count, std::size_t index_count,
+                        std::size_t vertex_stride) noexcept {
+    enum class Mode { Disabled, Always, SmallerUpload };
+    static const Mode mode = [] {
         const char *text = std::getenv("PSPRECOMP_DX12_NATIVE_INDEXED_DRAW");
-        if (text == nullptr || *text == '\0') return false;
-        return std::strcmp(text, "0") != 0 &&
-               std::strcmp(text, "false") != 0 && std::strcmp(text, "FALSE") != 0 &&
-               std::strcmp(text, "off") != 0 && std::strcmp(text, "OFF") != 0;
+        if (text == nullptr || *text == '\0' || std::strcmp(text, "0") == 0 ||
+            std::strcmp(text, "false") == 0 || std::strcmp(text, "FALSE") == 0 ||
+            std::strcmp(text, "off") == 0 || std::strcmp(text, "OFF") == 0)
+            return Mode::Disabled;
+        return std::strcmp(text, "auto") == 0 ? Mode::SmallerUpload : Mode::Always;
     }();
-    return enabled;
+    if (mode == Mode::Disabled || index_count == 0u) return false;
+    if (mode == Mode::Always) return true;
+    // Reject sizes beyond the shared upload arena before multiplying.
+    if (vertex_count >= index_count || index_count > kGeometryUploadCapacity / sizeof(std::uint32_t))
+        return false;
+    return (index_count - vertex_count) * vertex_stride > index_count * sizeof(std::uint32_t);
 }
 
 std::string hr_text(HRESULT hr, const char *where) {
@@ -570,15 +912,37 @@ void resolve_target_for_sampling(Dx12GeState &s, Dx12FramebufferTarget &target,
     }
 }
 
+void stop_backend_submissions(Dx12GeState &s) noexcept {
+    s.enabled = false;
+    s.direct_present_ok = false;
+    s.texture_heap_reuse_blocked = true;
+}
+
 bool wait_for_fence(Dx12GeState &s, UINT64 value, std::string &error) noexcept {
-    if (value == 0u || !s.fence || s.fence->GetCompletedValue() >= value) return true;
+    const Dx12PerfScope timing(s.report.perf_wait_for_frame_calls, s.report.perf_wait_for_frame_ns);
+    if (value == 0u || !s.fence) return true;
+    const auto completed = s.fence->GetCompletedValue();
+    if (completed == UINT64_MAX) {
+        stop_backend_submissions(s);
+        error = "DirectX 12 device removed before GE fence completion";
+        return false;
+    }
+    if (completed >= value) return true;
     HRESULT hr = s.fence->SetEventOnCompletion(value, s.fence_event);
     if (FAILED(hr)) {
         error = hr_text(hr, "ID3D12Fence::SetEventOnCompletion(GE frame)");
         return false;
     }
-    const DWORD result = WaitForSingleObject(s.fence_event, 5000u);
-    if (result != WAIT_OBJECT_0) {
+    const ULONGLONG deadline = GetTickCount64() + 5000u;
+    for (;;) {
+        const ULONGLONG now = GetTickCount64();
+        const DWORD timeout = now < deadline ? static_cast<DWORD>(deadline - now) : 0u;
+        const DWORD result = WaitForSingleObject(s.fence_event, timeout);
+        const auto after_wait = s.fence->GetCompletedValue();
+        if (after_wait != UINT64_MAX && after_wait >= value) return true;
+        if (after_wait == UINT64_MAX) stop_backend_submissions(s);
+        // A previous timed-out registration can still wake this event.
+        if (after_wait != UINT64_MAX && result == WAIT_OBJECT_0 && timeout != 0u) continue;
         std::ostringstream out;
         out << "DirectX 12 frame fence wait failed/timed out (wait=" << result << ')';
         if (s.device) {
@@ -589,7 +953,6 @@ bool wait_for_fence(Dx12GeState &s, UINT64 value, std::string &error) noexcept {
         error = out.str();
         return false;
     }
-    return true;
 }
 
 bool wait_for_gpu(Dx12GeState &s, std::string &error) noexcept {
@@ -597,31 +960,16 @@ bool wait_for_gpu(Dx12GeState &s, std::string &error) noexcept {
     const UINT64 value = s.next_fence++;
     HRESULT hr = s.queue->Signal(s.fence.Get(), value);
     if (FAILED(hr)) {
+        stop_backend_submissions(s);
         error = hr_text(hr, "ID3D12CommandQueue::Signal(GE)");
         return false;
     }
-    if (s.fence->GetCompletedValue() >= value) return true;
-    hr = s.fence->SetEventOnCompletion(value, s.fence_event);
-    if (FAILED(hr)) {
-        error = hr_text(hr, "ID3D12Fence::SetEventOnCompletion(GE)");
-        return false;
-    }
-    const DWORD result = WaitForSingleObject(s.fence_event, 5000u);
-    if (result != WAIT_OBJECT_0) {
-        std::ostringstream out;
-        out << "DirectX 12 GE fence wait failed/timed out (wait=" << result << ')';
-        if (s.device) {
-            const HRESULT removed = s.device->GetDeviceRemovedReason();
-            if (FAILED(removed)) out << "; device removed reason=0x" << std::hex
-                                     << static_cast<unsigned long>(removed);
-        }
-        error = out.str();
-        return false;
-    }
-    return true;
+    return wait_for_fence(s, value, error);
 }
 
 bool select_adapter(Dx12GeState &s, std::string &error) noexcept {
+    const char *requested = std::getenv("PSPRECOMP_DX12_ADAPTER_LUID");
+    const auto luid = requested ? std::strtoull(requested, nullptr, 10) : 0;
     for (UINT index = 0u;; ++index) {
         ComPtr<IDXGIAdapter1> candidate;
         HRESULT hr = s.factory->EnumAdapterByGpuPreference(
@@ -631,6 +979,7 @@ bool select_adapter(Dx12GeState &s, std::string &error) noexcept {
         DXGI_ADAPTER_DESC1 desc{};
         candidate->GetDesc1(&desc);
         if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) continue;
+        if (luid && std::bit_cast<std::uint64_t>(desc.AdapterLuid) != luid) continue;
         if (SUCCEEDED(D3D12CreateDevice(candidate.Get(), D3D_FEATURE_LEVEL_11_0,
                                          __uuidof(ID3D12Device), nullptr))) {
             s.adapter = candidate;
@@ -641,7 +990,8 @@ bool select_adapter(Dx12GeState &s, std::string &error) noexcept {
             return true;
         }
     }
-    error = "No Direct3D 12-capable hardware adapter was found for the GE renderer";
+    error = luid ? "The requested adapter is unavailable for Direct3D 12"
+                 : "No Direct3D 12-capable hardware adapter was found for the GE renderer";
     return false;
 }
 
@@ -669,7 +1019,7 @@ void select_depth_and_msaa(Dx12GeState &s) noexcept {
         s.depth_bits = 32u;
     }
 
-    UINT requested = static_cast<UINT>(std::clamp(rendering.msaa, 1u, 16u));
+    UINT requested = s.temporal.enabled ? 1u : static_cast<UINT>(std::clamp(rendering.msaa, 1u, 16u));
     if (requested != 1u && requested != 2u && requested != 4u &&
         requested != 8u && requested != 16u) requested = 1u;
     s.sample_count = 1u;
@@ -742,6 +1092,9 @@ std::uint8_t color_write_mask(const GeGpuDrawDescriptor &draw) noexcept {
         const std::uint32_t byte = (draw.color_write_mask >> (channel * 8u)) & 0xFFu;
         if (byte != 0xFFu) mask |= static_cast<std::uint8_t>(1u << channel);
     }
+    // RGB565 has no stored alpha. Keep the host target's opaque alpha while
+    // letting the fragment alpha reach the blend unit.
+    if ((draw.framebuffer_format & 3u) == 0u) mask &= ~D3D12_COLOR_WRITE_ENABLE_ALPHA;
     return mask;
 }
 
@@ -790,6 +1143,10 @@ bool adjacent_batch_merge_compatible(const Dx12Batch &a, const Dx12Batch &b) noe
     if (a.framebuffer_feedback || b.framebuffer_feedback) return false;
     if (a.indexed != b.indexed) return false;
     if (a.packed_0115 != b.packed_0115) return false;
+    // Raw-model tables carry a per-draw bone palette and raw byte offset.
+    // Preserve their draw boundary until a dedicated model-state merge rule
+    // has been proven equivalent.
+    if (a.raw_model || b.raw_model) return false;
     if (a.first_vertex + a.vertex_count != b.first_vertex) return false;
     if (a.indexed && a.first_index + a.index_count != b.first_index) return false;
     if ((a.draw.framebuffer_address & 0x001FFFF0u) !=
@@ -919,8 +1276,8 @@ VSOut VSMain(VSIn input) {
         float clipW = input.position.w;
         if (abs(clipW) < 1.0e-12) clipW = 1.0;
         o.position = float4(
-            (input.position.x * UvScaleOffset.x - 1.0) * clipW,
-            (1.0 - input.position.y * UvScaleOffset.y) * clipW,
+            (input.position.x * UvScaleOffset.x - 1.0 + TransformRow0.x) * clipW,
+            (1.0 - input.position.y * UvScaleOffset.y - TransformRow0.y) * clipW,
             saturate(input.position.z * UvScaleOffset.z) * clipW,
             clipW);
         o.uv = input.uv;
@@ -1029,7 +1386,6 @@ float4 QuantizeFramebuffer(float4 color, uint format) {
         color.r = Quantize(color.r, 31.0);
         color.g = Quantize(color.g, 63.0);
         color.b = Quantize(color.b, 31.0);
-        color.a = 1.0;
     } else if ((format & 3u) == 1u) { // GU_PSM_5551
         color.rgb = float3(Quantize(color.r,31.0), Quantize(color.g,31.0), Quantize(color.b,31.0));
         color.a = color.a >= 0.5 ? 1.0 : 0.0;
@@ -1088,6 +1444,24 @@ float4 PSMain(VSOut input) : SV_TARGET {
                        : hr_text(hr, "D3DCompile(DX12 GE packed 0115 VS)");
         return false;
     }
+    if (raw_model_requested()) {
+        errors.Reset();
+        const std::string raw_model_shader = std::string(kRawModelShaderHlsl) + shader +
+            kRawModelVertexEntryHlsl;
+        hr = D3DCompile(raw_model_shader.data(), raw_model_shader.size(), "VCSNativeDX12GERawModel",
+                        nullptr, nullptr, "VSMainRaw", "vs_5_1", flags, 0u,
+                        &s.raw_model_vertex_shader, &errors);
+        if (FAILED(hr)) {
+            // The optional experiment must never prevent the ordinary DX12
+            // backend from starting. Leave the raw shader unavailable; the
+            // capability query below will route every draw through CPU decode.
+            runtime_log_error("dx12 raw model shader",
+                errors ? std::string(static_cast<const char *>(errors->GetBufferPointer()), errors->GetBufferSize())
+                       : hr_text(hr, "D3DCompile(DX12 GE raw model VS)"));
+            s.raw_model_vertex_shader.Reset();
+        }
+    }
+    errors.Reset();
     errors.Reset();
     hr = D3DCompile(shader, std::strlen(shader), "VCSNativeDX12GE", nullptr, nullptr,
                     "PSMain", "ps_5_1", flags, 0u, &s.pixel_shader, &errors);
@@ -1166,7 +1540,17 @@ bool create_root_signature(Dx12GeState &s, std::string &error) noexcept {
     sampler_range.BaseShaderRegister = 0u;
     sampler_range.RegisterSpace = 0u;
     sampler_range.OffsetInDescriptorsFromTableStart = 0u;
-    std::array<D3D12_ROOT_PARAMETER, 4> parameters{};
+    std::array<D3D12_DESCRIPTOR_RANGE, 2> raw_model_ranges{};
+    raw_model_ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    raw_model_ranges[0].NumDescriptors = 1u;
+    raw_model_ranges[0].BaseShaderRegister = 2u;
+    raw_model_ranges[0].OffsetInDescriptorsFromTableStart = 0u;
+    raw_model_ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+    raw_model_ranges[1].NumDescriptors = 1u;
+    raw_model_ranges[1].BaseShaderRegister = 4u;
+    raw_model_ranges[1].OffsetInDescriptorsFromTableStart = 1u;
+    const bool raw_model = raw_model_requested() && s.raw_model_vertex_shader != nullptr;
+    std::array<D3D12_ROOT_PARAMETER, 5> parameters{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     parameters[0].DescriptorTable.NumDescriptorRanges = 1u;
     parameters[0].DescriptorTable.pDescriptorRanges = &srv_range;
@@ -1191,8 +1575,14 @@ bool create_root_signature(Dx12GeState &s, std::string &error) noexcept {
     // D3D12 root signature's 64 DWORD budget.
     parameters[3].Constants.Num32BitValues = 21u;
     parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    if (raw_model) {
+        parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[4].DescriptorTable.NumDescriptorRanges = static_cast<UINT>(raw_model_ranges.size());
+        parameters[4].DescriptorTable.pDescriptorRanges = raw_model_ranges.data();
+        parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
+    }
     D3D12_ROOT_SIGNATURE_DESC desc{};
-    desc.NumParameters = static_cast<UINT>(parameters.size());
+    desc.NumParameters = raw_model ? static_cast<UINT>(parameters.size()) : 4u;
     desc.pParameters = parameters.data();
     desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     ComPtr<ID3DBlob> blob, errors;
@@ -1212,6 +1602,133 @@ bool create_root_signature(Dx12GeState &s, std::string &error) noexcept {
     return true;
 }
 
+bool ensure_frame_readback(Dx12GeState &s, std::string &error, UINT width = 0, UINT height = 0) {
+    if (!width || !height) {
+        width = s.composition_width;
+        height = s.composition_height;
+    }
+    if (s.readback_buffer && s.readback_capacity >= s.readback_bytes &&
+        s.readback_footprint.Footprint.Width == width &&
+        s.readback_footprint.Footprint.Height == height) return true;
+    D3D12_RESOURCE_DESC color{};
+    color.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    color.Width = width;
+    color.Height = height;
+    color.DepthOrArraySize = 1u;
+    color.MipLevels = 1u;
+    color.Format = kColorFormat;
+    color.SampleDesc.Count = 1u;
+    color.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    color.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 bytes{};
+    s.device->GetCopyableFootprints(&color, 0u, 1u, 0u, &footprint, nullptr, nullptr, &bytes);
+    if (!s.readback_buffer || s.readback_capacity < bytes) {
+        if (s.readback_buffer && !wait_for_gpu(s, error)) return false;
+        D3D12_RESOURCE_DESC readback{};
+        readback.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        readback.Width = std::max<UINT64>(bytes, 256u);
+        readback.Height = 1u;
+        readback.DepthOrArraySize = 1u;
+        readback.MipLevels = 1u;
+        readback.SampleDesc.Count = 1u;
+        readback.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        ComPtr<ID3D12Resource> replacement;
+        const HRESULT hr = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &readback,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&replacement));
+        if (FAILED(hr)) { error = hr_text(hr, "CreateCommittedResource(DX12 GE readback)"); return false; }
+        s.readback_buffer = std::move(replacement);
+        s.readback_capacity = readback.Width;
+    }
+    s.readback_footprint = footprint;
+    s.readback_bytes = bytes;
+    return true;
+}
+
+std::span<const std::byte> game_frame_readback(const Dx12GeState &s) noexcept {
+    if (!s.published_readback_rgba.empty()) return s.published_readback_rgba;
+    return s.frame_rgba;
+}
+
+void unmap_published_readback(Dx12GeState &s) noexcept {
+    if (s.published_readback_rgba.empty()) return;
+    const D3D12_RANGE no_write{0u, 0u};
+    s.published_readback_buffer->Unmap(0u, &no_write);
+    s.published_readback_rgba = {};
+}
+
+bool publish_completed_readback(Dx12GeState &s) noexcept {
+    using Clock = Dx12PerfScope::Clock;
+    const bool timed = Dx12PerfScope::timing_enabled();
+    const auto started = timed ? Clock::now() : Clock::time_point{};
+    void *mapped = nullptr;
+    const D3D12_RANGE read_range{0u, static_cast<SIZE_T>(s.readback_bytes)};
+    const auto result = s.readback_buffer->Map(0u, &read_range, &mapped);
+    if (FAILED(result)) {
+        runtime_log_error("dx12 ge readback", hr_text(result, "ID3D12Resource::Map"));
+        return false;
+    }
+    const D3D12_RANGE no_write{0u, 0u};
+    if (!mapped) {
+        s.readback_buffer->Unmap(0u, &no_write);
+        return false;
+    }
+
+    const auto &footprint = s.readback_footprint.Footprint;
+    const std::size_t row_bytes = static_cast<std::size_t>(footprint.Width) * 4u;
+    const auto *source = static_cast<const std::byte *>(mapped) + s.readback_footprint.Offset;
+    const std::size_t frame_bytes = row_bytes * footprint.Height;
+    static const bool mapped_readback = [] {
+        const char *value = std::getenv("PSPRECOMP_DX12_MAPPED_FRAME_READBACK");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    if (mapped_readback && footprint.RowPitch == row_bytes && frame_bytes != 0u) {
+        // The fence has completed. Keep this resource mapped for the consumer
+        // and reuse the previous publication as the next GPU copy destination.
+        unmap_published_readback(s);
+        std::swap(s.published_readback_buffer, s.readback_buffer);
+        std::swap(s.published_readback_capacity, s.readback_capacity);
+        s.published_readback_rgba = {source, frame_bytes};
+        if (timed)
+            s.report.perf_readback_copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
+        return true;
+    }
+
+    try {
+        s.frame_rgba.resize(frame_bytes);
+    } catch (const std::exception &error) {
+        s.readback_buffer->Unmap(0u, &no_write);
+        runtime_log_error("dx12 ge readback", error.what());
+        return false;
+    }
+    for (UINT y = 0; y < footprint.Height; ++y)
+        std::memcpy(s.frame_rgba.data() + static_cast<std::size_t>(y) * row_bytes,
+                    source + static_cast<std::size_t>(y) * footprint.RowPitch, row_bytes);
+    s.readback_buffer->Unmap(0u, &no_write);
+    unmap_published_readback(s);
+    s.published_readback_buffer.Reset();
+    s.published_readback_capacity = 0u;
+    if (timed)
+        s.report.perf_readback_copy_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - started).count();
+    return true;
+}
+
+bool poll_window_readback(Dx12GeState &s, bool publish) noexcept {
+    if (s.pending_readback_fence == 0u) return false;
+    const auto completed = s.fence->GetCompletedValue();
+    if (completed < s.pending_readback_fence || completed == std::numeric_limits<UINT64>::max()) return false;
+    s.pending_readback_fence = 0u;
+    if (!publish || !publish_completed_readback(s)) return false;
+
+    s.report.presentation_width = s.readback_footprint.Footprint.Width;
+    s.report.presentation_height = s.readback_footprint.Footprint.Height;
+    s.report.game_frame_vblank = s.pending_readback_vblank;
+    s.report.game_frame_readback_bytes = game_frame_readback(s).size();
+    s.report.presented_framebuffer_target = s.pending_readback_target;
+    return true;
+}
 bool create_targets(Dx12GeState &s, std::string &error) noexcept {
     D3D12_DESCRIPTOR_HEAP_DESC rtv_desc{};
     rtv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
@@ -1229,7 +1746,7 @@ bool create_targets(Dx12GeState &s, std::string &error) noexcept {
 
     D3D12_DESCRIPTOR_HEAP_DESC srv_desc{};
     srv_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    srv_desc.NumDescriptors = kSrvCapacity;
+    srv_desc.NumDescriptors = kSrvHeapCapacity;
     srv_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     hr = s.device->CreateDescriptorHeap(&srv_desc, IID_PPV_ARGS(&s.srv_heap));
     if (FAILED(hr)) { error = hr_text(hr, "CreateDescriptorHeap(DX12 GE SRV)"); return false; }
@@ -1263,119 +1780,99 @@ bool create_targets(Dx12GeState &s, std::string &error) noexcept {
     default_sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
     s.device->CreateSampler(&default_sampler, sampler_cpu(s, 0u));
 
-    // Readback exists only for the validation probe / explicit diagnostics.
-    // Normal gameplay goes render-target -> SRV -> swapchain entirely on GPU.
-    if (s.readback_enabled) {
-        D3D12_RESOURCE_DESC color{};
-        color.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        color.Width = s.target_width;
-        color.Height = s.target_height;
-        color.DepthOrArraySize = 1u;
-        color.MipLevels = 1u;
-        color.Format = kColorFormat;
-        color.SampleDesc.Count = 1u;
-        color.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        color.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-        s.device->GetCopyableFootprints(&color, 0u, 1u, 0u, &s.readback_footprint,
-                                         &s.readback_rows, &s.readback_row_size, &s.readback_bytes);
-        D3D12_RESOURCE_DESC readback{};
-        readback.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        readback.Width = std::max<UINT64>(s.readback_bytes, 256u);
-        readback.Height = 1u;
-        readback.DepthOrArraySize = 1u;
-        readback.MipLevels = 1u;
-        readback.Format = DXGI_FORMAT_UNKNOWN;
-        readback.SampleDesc.Count = 1u;
-        readback.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        D3D12_HEAP_PROPERTIES readback_heap{};
-        readback_heap.Type = D3D12_HEAP_TYPE_READBACK;
-        hr = s.device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &readback,
-                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                IID_PPV_ARGS(&s.readback_buffer));
-        if (FAILED(hr)) { error = hr_text(hr, "CreateCommittedResource(DX12 GE readback)"); return false; }
-        s.frame_rgba.resize(static_cast<std::size_t>(s.target_width) * s.target_height * 4u);
-    } else {
-        s.frame_rgba.clear();
-        s.readback_bytes = 0u;
-    }
+    if (s.readback_enabled && !ensure_frame_readback(s, error)) return false;
+    return true;
+}
 
-    if (vcs_configuration().volumetric_clouds.enabled) {
-        const std::uint32_t divisor = std::clamp<std::uint32_t>(
-            vcs_configuration().volumetric_clouds.downscale_div, 1u, 8u);
-        std::uint32_t cloud_width = std::max(2u, (s.target_width + divisor - 1u) / divisor);
-        std::uint32_t cloud_height = std::max(2u, (s.target_height + divisor - 1u) / divisor);
-        cloud_width = (cloud_width + 1u) & ~1u;
-        cloud_height = (cloud_height + 1u) & ~1u;
-        if (s.next_rtv + 3u > kFramebufferTargetCapacity ||
-            s.next_srv + 7u > kSrvCapacity) {
-            error = "DX12 GE descriptor capacity exhausted by CloudWorks temporal targets";
+bool ensure_cloud_targets(Dx12GeState &s, std::string &error) noexcept {
+    if (!vcs_configuration().volumetric_clouds.enabled) return true;
+    const std::uint32_t divisor = std::clamp<std::uint32_t>(
+        vcs_configuration().volumetric_clouds.downscale_div, 1u, 8u);
+    std::uint32_t cloud_width = std::max(2u, (s.target_width + divisor - 1u) / divisor);
+    std::uint32_t cloud_height = std::max(2u, (s.target_height + divisor - 1u) / divisor);
+    cloud_width = (cloud_width + 1u) & ~1u;
+    cloud_height = (cloud_height + 1u) & ~1u;
+    if (s.next_rtv + 3u > kFramebufferTargetCapacity ||
+        (s.cloud_resolve_srv_base[0] == 0u && s.next_srv + 7u > kSrvCapacity)) {
+        error = "DX12 GE descriptor capacity exhausted by CloudWorks temporal targets";
+        return false;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Format = kCloudFormat;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MipLevels = 1u;
+    const auto create_cloud_target = [&](CloudRenderTarget &target,
+                                         std::uint32_t width,
+                                         std::uint32_t height,
+                                         const char *name) -> bool {
+        target.width = width;
+        target.height = height;
+        target.rtv_index = s.next_rtv++;
+        target.srv_index = allocate_target_srv(s);
+        if (target.srv_index == 0u) {
+            error = "DX12 GE SRV capacity exhausted by CloudWorks temporal targets";
             return false;
         }
-        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srv.Format = kCloudFormat;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels = 1u;
-        const auto create_cloud_target = [&](CloudRenderTarget &target,
-                                             std::uint32_t width,
-                                             std::uint32_t height,
-                                             const char *name) -> bool {
-            target.width = width;
-            target.height = height;
-            target.rtv_index = s.next_rtv++;
-            target.srv_index = s.next_srv++;
-            D3D12_RESOURCE_DESC image{};
-            image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            image.Width = width;
-            image.Height = height;
-            image.DepthOrArraySize = 1u;
-            image.MipLevels = 1u;
-            image.Format = kCloudFormat;
-            image.SampleDesc.Count = 1u;
-            image.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            image.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            D3D12_HEAP_PROPERTIES heap{};
-            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_CLEAR_VALUE clear{};
-            clear.Format = kCloudFormat;
-            // Cloud buffers store premultiplied light + remaining transmittance.
-            clear.Color[3] = 1.0f;
-            const HRESULT create_hr = s.device->CreateCommittedResource(
-                &heap, D3D12_HEAP_FLAG_NONE, &image,
-                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear,
-                IID_PPV_ARGS(&target.image));
-            if (FAILED(create_hr)) {
-                error = hr_text(create_hr, name);
+        target.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        D3D12_RESOURCE_DESC image{};
+        image.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        image.Width = width;
+        image.Height = height;
+        image.DepthOrArraySize = 1u;
+        image.MipLevels = 1u;
+        image.Format = kCloudFormat;
+        image.SampleDesc.Count = 1u;
+        image.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        image.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_CLEAR_VALUE clear{};
+        clear.Format = kCloudFormat;
+        // Cloud buffers store premultiplied light + remaining transmittance.
+        clear.Color[3] = 1.0f;
+        const HRESULT create_hr = s.device->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &image,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clear,
+            IID_PPV_ARGS(&target.image));
+        if (FAILED(create_hr)) {
+            error = hr_text(create_hr, name);
+            return false;
+        }
+        s.device->CreateRenderTargetView(target.image.Get(), nullptr,
+                                         rtv_cpu(s, target.rtv_index));
+        s.device->CreateShaderResourceView(target.image.Get(), &srv,
+                                           srv_cpu(s, target.srv_index));
+        return true;
+    };
+    if (!create_cloud_target(s.cloud_history[0], cloud_width, cloud_height,
+                             "Create CloudWorks history 0") ||
+        !create_cloud_target(s.cloud_history[1], cloud_width, cloud_height,
+                             "Create CloudWorks history 1") ||
+        !create_cloud_target(s.cloud_march, cloud_width / 2u, cloud_height / 2u,
+                             "Create CloudWorks sparse march"))
+        return false;
+    // Resolve needs t0=march and t1=the selected previous history in one
+    // contiguous descriptor table. Duplicate the SRVs for each ping-pong side.
+    for (std::uint32_t index = 0u; index < 2u; ++index) {
+        if (s.cloud_resolve_srv_base[index] == 0u) {
+            if (s.next_srv + 2u > kSrvCapacity) {
+                error = "DX12 GE descriptor capacity exhausted by CloudWorks resolve SRVs";
                 return false;
             }
-            s.device->CreateRenderTargetView(target.image.Get(), nullptr,
-                                             rtv_cpu(s, target.rtv_index));
-            s.device->CreateShaderResourceView(target.image.Get(), &srv,
-                                               srv_cpu(s, target.srv_index));
-            return true;
-        };
-        if (!create_cloud_target(s.cloud_history[0], cloud_width, cloud_height,
-                                 "Create CloudWorks history 0") ||
-            !create_cloud_target(s.cloud_history[1], cloud_width, cloud_height,
-                                 "Create CloudWorks history 1") ||
-            !create_cloud_target(s.cloud_march, cloud_width / 2u, cloud_height / 2u,
-                                 "Create CloudWorks sparse march"))
-            return false;
-        // Resolve needs t0=march and t1=the selected previous history in one
-        // contiguous descriptor table. Duplicate the SRVs for each ping-pong side.
-        for (std::uint32_t index = 0u; index < 2u; ++index) {
             s.cloud_resolve_srv_base[index] = s.next_srv;
-            s.device->CreateShaderResourceView(s.cloud_march.image.Get(), &srv,
-                                               srv_cpu(s, s.next_srv++));
-            s.device->CreateShaderResourceView(s.cloud_history[index].image.Get(), &srv,
-                                               srv_cpu(s, s.next_srv++));
+            s.next_srv += 2u;
         }
-        runtime_log_line("CloudWorks temporal buffers history=" +
-                         std::to_string(cloud_width) + "x" + std::to_string(cloud_height) +
-                         " march=" + std::to_string(cloud_width / 2u) + "x" +
-                         std::to_string(cloud_height / 2u) + " (DownscaleDiv=" +
-                         std::to_string(divisor) + ")");
+        s.device->CreateShaderResourceView(s.cloud_march.image.Get(), &srv,
+                                           srv_cpu(s, s.cloud_resolve_srv_base[index]));
+        s.device->CreateShaderResourceView(s.cloud_history[index].image.Get(), &srv,
+                                           srv_cpu(s, s.cloud_resolve_srv_base[index] + 1u));
     }
+    runtime_log_line("CloudWorks temporal buffers history=" +
+                     std::to_string(cloud_width) + "x" + std::to_string(cloud_height) +
+                     " march=" + std::to_string(cloud_width / 2u) + "x" +
+                     std::to_string(cloud_height / 2u) + " (DownscaleDiv=" +
+                     std::to_string(divisor) + ")");
     return true;
 }
 
@@ -1388,6 +1885,17 @@ const Dx12FramebufferTarget *find_framebuffer_target(const Dx12GeState &s,
                                                       std::uint32_t address) noexcept {
     const auto found = s.frame_targets.find(address & 0x001FFFF0u);
     return found == s.frame_targets.end() ? nullptr : &found->second;
+}
+
+Dx12FramebufferTarget *find_feedback_target(Dx12GeState &s, std::uint32_t texture_address) noexcept {
+    using psprecomp::GuestMemory;
+    const auto physical = GuestMemory::canonical(texture_address);
+    // Target keys fold VRAM mirrors together. Check the memory region first:
+    // a texture atlas in main RAM can have the same low bits as a framebuffer.
+    if (physical < GuestMemory::kVramPhysicalBase ||
+        physical >= GuestMemory::kVramPhysicalBase + GuestMemory::kVramAddressSpan)
+        return nullptr;
+    return find_framebuffer_target(s, physical);
 }
 
 void note_framebuffer_logical_extent(Dx12GeState &s, std::uint32_t address,
@@ -1404,22 +1912,26 @@ void note_framebuffer_logical_extent(Dx12GeState &s, std::uint32_t address,
     if (height != 0u) target->logical_height = std::max(target->logical_height, height);
 }
 
-bool ensure_framebuffer_target(Dx12GeState &s, std::uint32_t address,
-                               std::string &error) noexcept {
-    address &= 0x001FFFF0u;
-    if (auto *existing = find_framebuffer_target(s, address)) return existing->color != nullptr;
+bool create_framebuffer_target(Dx12GeState &s, Dx12FramebufferTarget &target, std::uint32_t address,
+                               std::uint32_t width, std::uint32_t height, bool sample_depth,
+                               std::string &error) {
     if (!s.device || !s.rtv_heap || !s.dsv_heap || !s.srv_heap ||
         s.next_rtv >= kFramebufferTargetCapacity || s.next_dsv >= kFramebufferTargetCapacity ||
-        s.next_srv >= kSrvCapacity) {
+        s.next_srv + (sample_depth ? 1u : 0u) >= kSrvCapacity) {
         error = "DX12 framebuffer target/descriptor capacity exhausted";
         return false;
     }
 
-    Dx12FramebufferTarget target{};
     target.address = address;
+    target.width = width;
+    target.height = height;
     target.rtv_index = s.next_rtv++;
     target.dsv_index = s.next_dsv++;
-    target.srv_index = s.next_srv++;
+    target.srv_index = allocate_target_srv(s);
+    if (target.srv_index == 0u) {
+        error = "DX12 framebuffer target SRV descriptor capacity exhausted";
+        return false;
+    }
 
     D3D12_HEAP_PROPERTIES default_heap{};
     default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1428,8 +1940,8 @@ bool ensure_framebuffer_target(Dx12GeState &s, std::uint32_t address,
     // feedback and swapchain presentation never need Texture2DMS shaders.
     D3D12_RESOURCE_DESC color{};
     color.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    color.Width = s.target_width;
-    color.Height = s.target_height;
+    color.Width = width;
+    color.Height = height;
     color.DepthOrArraySize = 1u;
     color.MipLevels = 1u;
     color.Format = kColorFormat;
@@ -1472,11 +1984,16 @@ bool ensure_framebuffer_target(Dx12GeState &s, std::uint32_t address,
 
     D3D12_RESOURCE_DESC depth{};
     depth.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    depth.Width = s.target_width;
-    depth.Height = s.target_height;
+    depth.Width = width;
+    depth.Height = height;
     depth.DepthOrArraySize = 1u;
     depth.MipLevels = 1u;
     depth.Format = s.depth_format;
+    if (sample_depth) {
+        depth.Format = s.depth_format == DXGI_FORMAT_D16_UNORM ? DXGI_FORMAT_R16_TYPELESS :
+                       s.depth_format == DXGI_FORMAT_D24_UNORM_S8_UINT ? DXGI_FORMAT_R24G8_TYPELESS :
+                       DXGI_FORMAT_R32_TYPELESS;
+    }
     depth.SampleDesc.Count = s.sample_count;
     depth.SampleDesc.Quality = s.sample_quality;
     depth.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -1494,8 +2011,37 @@ bool ensure_framebuffer_target(Dx12GeState &s, std::uint32_t address,
     dsv.ViewDimension = s.sample_count > 1u ? D3D12_DSV_DIMENSION_TEXTURE2DMS
                                             : D3D12_DSV_DIMENSION_TEXTURE2D;
     s.device->CreateDepthStencilView(target.depth.Get(), &dsv, dsv_cpu(s, target.dsv_index));
+    if (sample_depth) {
+        target.depth_srv_index = allocate_target_srv(s);
+        if (target.depth_srv_index == 0u) {
+            error = "DX12 framebuffer depth SRV descriptor capacity exhausted";
+            return false;
+        }
+        srv.Format = s.depth_format == DXGI_FORMAT_D16_UNORM ? DXGI_FORMAT_R16_UNORM :
+                     s.depth_format == DXGI_FORMAT_D24_UNORM_S8_UINT ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS :
+                     DXGI_FORMAT_R32_FLOAT;
+        s.device->CreateShaderResourceView(target.depth.Get(), &srv, srv_cpu(s, target.depth_srv_index));
+    }
 
     target.color_state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    return true;
+}
+
+bool ensure_framebuffer_target(Dx12GeState &s, std::uint32_t address, std::string &error) {
+    address &= 0x001FFFF0u;
+    if (auto *existing = find_framebuffer_target(s, address)) return existing->color != nullptr;
+    const bool composition = address == kVcsComposedFramebuffer ||
+        (s.temporal.reconstructing() &&
+         (address == 0u || address == 0x00044000u || address == s.display_framebuffer));
+    const bool world = address == kVcsWorldFramebuffer && s.temporal.reconstructing();
+    const std::uint32_t width = world ? s.world_canvas_width
+        : (composition ? s.composition_width : s.target_width);
+    const std::uint32_t height = world ? s.world_canvas_height
+        : (composition ? s.composition_height : s.target_height);
+    const bool sample_depth = s.temporal.enabled && s.sample_count == 1u &&
+        address == kVcsWorldFramebuffer;
+    Dx12FramebufferTarget target{};
+    if (!create_framebuffer_target(s, target, address, width, height, sample_depth, error)) return false;
     s.frame_targets.emplace(address, std::move(target));
     s.known_frame_targets.insert(address);
     s.report.framebuffer_targets_observed = s.known_frame_targets.size();
@@ -1504,7 +2050,7 @@ bool ensure_framebuffer_target(Dx12GeState &s, std::uint32_t address,
         std::ostringstream log;
         const auto created = s.frame_targets.find(address);
         log << "dx12 framebuffer target created address=0x" << std::hex << address
-            << std::dec << " size=" << s.target_width << 'x' << s.target_height
+            << std::dec << " size=" << width << 'x' << height
             << " msaa=" << s.sample_count << " depth=" << s.depth_bits
             << " srv=" << (created != s.frame_targets.end() ? created->second.srv_index : 0u);
         runtime_log_line(log.str());
@@ -1523,8 +2069,8 @@ bool ensure_feedback_copy(Dx12GeState &s, Dx12FramebufferTarget &target,
     default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC color{};
     color.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    color.Width = s.target_width;
-    color.Height = s.target_height;
+    color.Width = target.width;
+    color.Height = target.height;
     color.DepthOrArraySize = 1u;
     color.MipLevels = 1u;
     color.Format = kColorFormat;
@@ -1535,7 +2081,11 @@ bool ensure_feedback_copy(Dx12GeState &s, Dx12FramebufferTarget &target,
                                                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                                                     nullptr, IID_PPV_ARGS(&target.feedback_copy));
     if (FAILED(hr)) { error = hr_text(hr, "CreateCommittedResource(DX12 feedback snapshot)"); return false; }
-    target.feedback_srv_index = s.next_srv++;
+    target.feedback_srv_index = allocate_target_srv(s);
+    if (target.feedback_srv_index == 0u) {
+        error = "DX12 feedback SRV descriptor capacity exhausted";
+        return false;
+    }
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Format = kColorFormat;
@@ -1551,6 +2101,7 @@ ComPtr<ID3D12PipelineState> create_pipeline(Dx12GeState &s,
                                             const GeGpuDrawDescriptor &draw,
                                             bool packed_0115, bool cull_enabled,
                                             bool accept_counter_clockwise,
+                                            bool raw_model,
                                             std::string &error) noexcept {
     static const D3D12_INPUT_ELEMENT_DESC layout[] = {
         {"POSITION", 0u, DXGI_FORMAT_R32G32B32A32_FLOAT, 0u,
@@ -1576,12 +2127,14 @@ ComPtr<ID3D12PipelineState> create_pipeline(Dx12GeState &s,
     };
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
     pso.pRootSignature = s.root_signature.Get();
-    ID3DBlob *vs = packed_0115 ? s.packed_0115_vertex_shader.Get() : s.vertex_shader.Get();
+    ID3DBlob *vs = raw_model ? s.raw_model_vertex_shader.Get()
+        : (packed_0115 ? s.packed_0115_vertex_shader.Get() : s.vertex_shader.Get());
     pso.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
     pso.PS = {s.pixel_shader->GetBufferPointer(), s.pixel_shader->GetBufferSize()};
-    pso.InputLayout = packed_0115
-        ? D3D12_INPUT_LAYOUT_DESC{packed_layout, static_cast<UINT>(std::size(packed_layout))}
-        : D3D12_INPUT_LAYOUT_DESC{layout, static_cast<UINT>(std::size(layout))};
+    pso.InputLayout = raw_model ? D3D12_INPUT_LAYOUT_DESC{nullptr, 0u}
+        : (packed_0115
+            ? D3D12_INPUT_LAYOUT_DESC{packed_layout, static_cast<UINT>(std::size(packed_layout))}
+            : D3D12_INPUT_LAYOUT_DESC{layout, static_cast<UINT>(std::size(layout))});
     pso.SampleMask = UINT_MAX;
     pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pso.RasterizerState.CullMode = cull_enabled ? D3D12_CULL_MODE_BACK : D3D12_CULL_MODE_NONE;
@@ -1658,15 +2211,17 @@ ComPtr<ID3D12PipelineState> create_pipeline(Dx12GeState &s,
 
 ID3D12PipelineState *pipeline_for(Dx12GeState &s, const GeGpuDrawDescriptor &draw,
                                   bool packed_0115, bool cull_enabled,
-                                  bool accept_counter_clockwise, std::string &error) noexcept {
+                                  bool accept_counter_clockwise, bool raw_model,
+                                  std::string &error) noexcept {
     const std::uint64_t key = pipeline_key(draw) |
         (packed_0115 ? (std::uint64_t{1} << 63u) : 0u) |
         (cull_enabled ? (std::uint64_t{1} << 62u) : 0u) |
-        (accept_counter_clockwise ? (std::uint64_t{1} << 61u) : 0u);
+        (accept_counter_clockwise ? (std::uint64_t{1} << 61u) : 0u) |
+        (raw_model ? (std::uint64_t{1} << 60u) : 0u);
     const auto found = s.pipelines.find(key);
     if (found != s.pipelines.end()) return found->second.Get();
     ComPtr<ID3D12PipelineState> pipeline = create_pipeline(
-        s, draw, packed_0115, cull_enabled, accept_counter_clockwise, error);
+        s, draw, packed_0115, cull_enabled, accept_counter_clockwise, raw_model, error);
     if (!pipeline) return nullptr;
     ID3D12PipelineState *raw = pipeline.Get();
     s.pipelines.emplace(key, std::move(pipeline));
@@ -1752,11 +2307,91 @@ bool create_present_pipeline(Dx12GeState &s, std::string &error) noexcept {
         error = hr_text(hr, "CreateGraphicsPipelineState(DX12 GE present)");
         return false;
     }
+    if (s.temporal.enabled && s.sample_count == 1u && !s.temporal.pipeline) {
+        ComPtr<ID3DBlob> shader, errors;
+        const HRESULT compiled = D3DCompile(kDx12TemporalShader, sizeof(kDx12TemporalShader) - 1u,
+            "VCSNative DX12 temporal inputs", nullptr, nullptr, "MotionPS", "ps_5_1",
+            D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS, 0u, &shader, &errors);
+        if (FAILED(compiled)) {
+            error = errors ? static_cast<const char *>(errors->GetBufferPointer())
+                           : hr_text(compiled, "MotionPS");
+            return false;
+        }
+        auto temporal_pso = pso;
+        temporal_pso.PS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+        temporal_pso.NumRenderTargets = 2u;
+        temporal_pso.RTVFormats[0] = DXGI_FORMAT_R16G16_FLOAT;
+        temporal_pso.RTVFormats[1] = DXGI_FORMAT_R32_FLOAT;
+        const HRESULT created = s.device->CreateGraphicsPipelineState(
+            &temporal_pso, IID_PPV_ARGS(&s.temporal.pipeline));
+        if (FAILED(created)) {
+            error = hr_text(created, "CreateGraphicsPipelineState(DX12 motion/depth)");
+            return false;
+        }
+    }
+    if (!s.temporal.reconstructing() &&
+        vcs_configuration().rendering.fsr1 != Fsr1Quality::Off) {
+        std::string source(kDx12FsrDefinesHlsl);
+        source.append(reinterpret_cast<const char *>(kDx12FsrPortabilityHlsl),
+                      sizeof(kDx12FsrPortabilityHlsl));
+        source.append("\n");
+        source.append(reinterpret_cast<const char *>(kDx12FsrFiltersHlsl),
+                      sizeof(kDx12FsrFiltersHlsl));
+        source.append(kDx12FsrShaderHlsl);
+        const auto create_fsr_pipeline = [&](const char *entry, auto &pipeline) {
+            ComPtr<ID3DBlob> shader, errors;
+            const HRESULT compiled = D3DCompile(source.data(), source.size(),
+                "VCSNative DX12 FSR 1", nullptr, nullptr, entry, "ps_5_1",
+                D3DCOMPILE_OPTIMIZATION_LEVEL3, 0u, &shader, &errors);
+            if (FAILED(compiled)) {
+                error = errors ? static_cast<const char *>(errors->GetBufferPointer())
+                               : hr_text(compiled, entry);
+                return false;
+            }
+            pso.PS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+            const HRESULT created = s.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline));
+            if (FAILED(created)) error = hr_text(created, entry);
+            return SUCCEEDED(created);
+        };
+        if (!create_fsr_pipeline("EasuPS", s.fsr_easu_pipeline) ||
+            !create_fsr_pipeline("RcasPS", s.fsr_rcas_pipeline)) return false;
+    }
     return true;
 }
 
 void release_swapchain_buffers(Dx12GeState &s) noexcept {
     for (auto &buffer : s.backbuffers) buffer.Reset();
+}
+
+void close_xefg_context(Dx12XeFg &xefg) {
+    if (xefg.context) xefg.close(xefg.context);
+    xefg.context = nullptr;
+    xefg.proxy_active = false;
+    xefg.composite_ready = false;
+    xefg.world_epoch = 0;
+    xefg.last_tagged_world = 0;
+    xefg.last_present = {};
+}
+
+bool load_dx12_xefg(Dx12GeState &s) {
+    auto &fg = s.xefg;
+    fg.module = LoadLibraryExW(L"VcsDx12XeFgBridge.dll", nullptr,
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!fg.module) return false;
+    fg.open = reinterpret_cast<Dx12XeFgOpen>(GetProcAddress(fg.module, "VcsXeFgOpen"));
+    fg.create_swapchain = reinterpret_cast<Dx12XeFgCreateSwapchain>(
+        GetProcAddress(fg.module, "VcsXeFgCreateSwapchain"));
+    fg.begin = reinterpret_cast<Dx12XeFgBegin>(GetProcAddress(fg.module, "VcsXeFgBegin"));
+    fg.tag = reinterpret_cast<Dx12XeFgTag>(GetProcAddress(fg.module, "VcsXeFgTag"));
+    fg.before_present = reinterpret_cast<Dx12XeFgBeforePresent>(
+        GetProcAddress(fg.module, "VcsXeFgBeforePresent"));
+    fg.after_present = reinterpret_cast<Dx12XeFgAfterPresent>(
+        GetProcAddress(fg.module, "VcsXeFgAfterPresent"));
+    fg.close = reinterpret_cast<Dx12XeFgClose>(GetProcAddress(fg.module, "VcsXeFgClose"));
+    if (!fg.open || !fg.create_swapchain || !fg.begin || !fg.tag ||
+        !fg.before_present || !fg.after_present || !fg.close) return false;
+    fg.context = fg.open(s.device.Get());
+    return fg.context != nullptr;
 }
 
 bool create_swapchain_buffers(Dx12GeState &s, std::string &error) noexcept {
@@ -1809,28 +2444,46 @@ bool ensure_swapchain(Dx12GeState &s, std::string &error) noexcept {
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-    ComPtr<IDXGISwapChain1> swap1;
-    hr = s.factory->CreateSwapChainForHwnd(s.queue.Get(), s.native_window,
-                                            &desc, nullptr, nullptr, &swap1);
-    s.swapchain_tearing = SUCCEEDED(hr);
-    if (FAILED(hr)) {
-        // A driver may reject tearing on a particular setup; retry without it.
-        desc.Flags = 0u;
-        hr = s.factory->CreateSwapChainForHwnd(s.queue.Get(), s.native_window,
-                                                &desc, nullptr, nullptr, &swap1);
-        s.swapchain_tearing = false;
+    BOOL tearing_supported = FALSE;
+    if (SUCCEEDED(s.factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+        &tearing_supported, sizeof(tearing_supported))) && tearing_supported) {
+        desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     }
-    if (FAILED(hr)) { error = hr_text(hr, "CreateSwapChainForHwnd(DX12 GE)"); return false; }
+    ComPtr<IDXGISwapChain1> swap1;
+    if (s.xefg.requested) {
+        if (!s.xefg.context) s.xefg.context = s.xefg.open(s.device.Get());
+        s.xefg.proxy_active = s.xefg.context && s.xefg.create_swapchain(s.xefg.context,
+            s.native_window, &desc, s.queue.Get(), s.factory.Get(), &s.swapchain);
+        if (!s.xefg.proxy_active) {
+            s.swapchain.Reset();
+            close_xefg_context(s.xefg);
+            s.xefg.requested = false;
+            s.xefg.available = false;
+            s.report.frame_generation_available = s.dlss_fg.supported;
+            runtime_log_error("dx12 XeSS-FG", "proxy swap chain failed; using DXGI presentation");
+        }
+    }
+    if (!s.swapchain) {
+        hr = s.factory->CreateSwapChainForHwnd(s.queue.Get(), s.native_window,
+                                              &desc, nullptr, nullptr, &swap1);
+        if (FAILED(hr) && desc.Flags) {
+            desc.Flags = 0u;
+            hr = s.factory->CreateSwapChainForHwnd(s.queue.Get(), s.native_window,
+                                                  &desc, nullptr, nullptr, &swap1);
+        }
+        if (FAILED(hr)) { error = hr_text(hr, "CreateSwapChainForHwnd(DX12 GE)"); return false; }
+        hr = swap1.As(&s.swapchain);
+        if (FAILED(hr)) { error = hr_text(hr, "Query IDXGISwapChain3(DX12 GE)"); return false; }
+    }
+    s.swapchain_tearing = (desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u;
     (void)s.factory->MakeWindowAssociation(s.native_window, DXGI_MWA_NO_ALT_ENTER);
-    hr = swap1.As(&s.swapchain);
-    if (FAILED(hr)) { error = hr_text(hr, "Query IDXGISwapChain3(DX12 GE)"); return false; }
     s.swap_width = surface_width;
     s.swap_height = surface_height;
     if (!create_swapchain_buffers(s, error)) return false;
     s.report.swapchain_active = true;
     runtime_log_line("dx12 ge direct swapchain created " + std::to_string(surface_width) + "x" +
                      std::to_string(surface_height));
+    if (s.xefg.proxy_active) runtime_log_line("dx12 XeSS-FG proxy swapchain active");
     return true;
 }
 
@@ -2076,7 +2729,6 @@ const CloudCameraCandidate *select_cloud_camera(const Dx12GeState &s) noexcept {
     // VCS' main 3D world surface is 0x00088000. Prefer it strictly over the
     // later display/HUD target; choosing the latter makes clouds cover the HUD
     // and every transparent entity regardless of the insertion boundary.
-    constexpr std::uint32_t kVcsWorldFramebuffer = 0x00088000u;
     const CloudCameraCandidate *best_world = nullptr;
     for (const CloudCameraCandidate &candidate : s.cloud_cameras) {
         if ((candidate.target & 0x001FFFF0u) != kVcsWorldFramebuffer ||
@@ -2201,13 +2853,7 @@ CloudShaderConstants cloud_present_constants(const Dx12GeState &s) noexcept {
 
 void record_clouds_into_world_target(Dx12GeState &s, Dx12FramebufferTarget &target,
                                      const CloudShaderConstants &clouds) noexcept {
-    if (!s.cloud_history[0].image || !s.cloud_history[1].image ||
-        !s.cloud_march.image || !s.cloud_target_pipeline ||
-        !s.cloud_resolve_pipeline || !s.cloud_composite_pipeline)
-        return;
     CloudShaderConstants draw_clouds = clouds;
-    const std::uint32_t settings = std::bit_cast<std::uint32_t>(draw_clouds.camera_settings[3]);
-    if ((settings & 0x10000u) == 0u) return;
 
     const std::uint32_t previous_index = s.cloud_history_index & 1u;
     const std::uint32_t current_index = 1u - previous_index;
@@ -2342,10 +2988,10 @@ void record_clouds_into_world_target(Dx12GeState &s, Dx12FramebufferTarget &targ
     const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_cpu(s, target.dsv_index);
     s.list->OMSetRenderTargets(1u, &rtv, FALSE, &dsv);
     const D3D12_VIEWPORT viewport{
-        0.0f, 0.0f, static_cast<float>(s.target_width),
-        static_cast<float>(s.target_height), 0.0f, 1.0f};
-    const D3D12_RECT scissor{0, 0, static_cast<LONG>(s.target_width),
-                             static_cast<LONG>(s.target_height)};
+        0.0f, 0.0f, static_cast<float>(target.width),
+        static_cast<float>(target.height), 0.0f, 1.0f};
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(target.width),
+                             static_cast<LONG>(target.height)};
     s.list->RSSetViewports(1u, &viewport);
     s.list->RSSetScissorRects(1u, &scissor);
     s.list->SetPipelineState(s.cloud_composite_pipeline.Get());
@@ -2360,46 +3006,1022 @@ void record_clouds_into_world_target(Dx12GeState &s, Dx12FramebufferTarget &targ
     s.list->DrawInstanced(3u, 1u, 0u, 0u);
 }
 
+bool ensure_fsr_easu_target(Dx12GeState &s, UINT width, UINT height, std::string &error) {
+    auto &target = s.fsr_easu_target;
+    if (target.image && target.width == width && target.height == height) return true;
+    if (target.image && !wait_for_gpu(s, error)) return false;
+    if (!target.image && (s.next_rtv >= kFramebufferTargetCapacity || s.next_srv >= kSrvCapacity)) {
+        error = "DX12 FSR 1 descriptor capacity exhausted";
+        return false;
+    }
+
+    D3D12_RESOURCE_DESC info{};
+    info.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    info.Width = width;
+    info.Height = height;
+    info.DepthOrArraySize = 1u;
+    info.MipLevels = 1u;
+    info.Format = kColorFormat;
+    info.SampleDesc.Count = 1u;
+    info.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    ComPtr<ID3D12Resource> image;
+    const HRESULT hr = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &info,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&image));
+    if (FAILED(hr)) { error = hr_text(hr, "CreateCommittedResource(DX12 FSR 1)"); return false; }
+
+    if (!target.image) {
+        target.rtv_index = s.next_rtv++;
+        target.srv_index = allocate_target_srv(s);
+        if (target.srv_index == 0u) {
+            error = "DX12 FSR 1 SRV descriptor capacity exhausted";
+            return false;
+        }
+    }
+    target.image = std::move(image);
+    target.width = width;
+    target.height = height;
+    s.device->CreateRenderTargetView(target.image.Get(), nullptr, rtv_cpu(s, target.rtv_index));
+    s.device->CreateShaderResourceView(target.image.Get(), nullptr, srv_cpu(s, target.srv_index));
+    runtime_log_line("dx12 FSR 1 EASU+RCAS " + std::to_string(s.target_width) + "x" +
+        std::to_string(s.target_height) + " -> " + std::to_string(width) + "x" +
+        std::to_string(height));
+    return true;
+}
+
+void set_present_viewport(Dx12GeState &s, PresentationRectangle rect) {
+    const D3D12_VIEWPORT viewport{static_cast<float>(rect.x), static_cast<float>(rect.y),
+        static_cast<float>(rect.width), static_cast<float>(rect.height), 0.0f, 1.0f};
+    const D3D12_RECT scissor{rect.x, rect.y, rect.x + rect.width, rect.y + rect.height};
+    s.list->RSSetViewports(1u, &viewport);
+    s.list->RSSetScissorRects(1u, &scissor);
+}
+
+bool ensure_scene_resolve_root(Dx12GeState &s, std::string &error) {
+    auto &temporal = s.temporal;
+    if (temporal.resolve_root) return true;
+    std::array<D3D12_DESCRIPTOR_RANGE, 3> ranges{};
+    std::array<D3D12_ROOT_PARAMETER, 4> params{};
+    for (UINT i = 0; i < ranges.size(); ++i) {
+        ranges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        ranges[i].NumDescriptors = 1u;
+        ranges[i].BaseShaderRegister = i;
+        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[i].DescriptorTable = {1u, &ranges[i]};
+        params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    }
+    params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[3].Constants = {0u, 0u, 6u};
+    params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_STATIC_SAMPLER_DESC sampler{};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.MaxAnisotropy = 1u;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.NumParameters = static_cast<UINT>(params.size());
+    desc.pParameters = params.data();
+    desc.NumStaticSamplers = 1u;
+    desc.pStaticSamplers = &sampler;
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ComPtr<ID3DBlob> root, errors;
+    HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &root, &errors);
+    if (FAILED(hr)) {
+        error = errors ? static_cast<const char *>(errors->GetBufferPointer())
+                       : hr_text(hr, "D3D12SerializeRootSignature(DX12 scene resolve)");
+        return false;
+    }
+    hr = s.device->CreateRootSignature(0u, root->GetBufferPointer(), root->GetBufferSize(),
+                                       IID_PPV_ARGS(&temporal.resolve_root));
+    if (FAILED(hr)) error = hr_text(hr, "CreateRootSignature(DX12 scene resolve)");
+    return SUCCEEDED(hr);
+}
+
+bool create_scene_pipeline(Dx12GeState &s, const char *source, std::size_t source_size,
+                           const char *entry, DXGI_FORMAT color, DXGI_FORMAT second, bool write_depth,
+                           ComPtr<ID3D12PipelineState> &pipeline, std::string &error) {
+    if (!ensure_scene_resolve_root(s, error)) return false;
+    ComPtr<ID3DBlob> shader, errors;
+    HRESULT hr = D3DCompile(source, source_size, "VCSNative DX12 scene resolve", nullptr,
+        nullptr, entry, "ps_5_1",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS, 0u, &shader, &errors);
+    if (FAILED(hr)) {
+        error = errors ? static_cast<const char *>(errors->GetBufferPointer())
+                       : hr_text(hr, entry);
+        return false;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = s.temporal.resolve_root.Get();
+    pso.VS = {s.present_vertex_shader->GetBufferPointer(), s.present_vertex_shader->GetBufferSize()};
+    pso.PS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+    pso.SampleMask = UINT_MAX;
+    pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso.RasterizerState.DepthClipEnable = TRUE;
+    pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso.DepthStencilState.DepthEnable = write_depth;
+    pso.DepthStencilState.DepthWriteMask = write_depth ? D3D12_DEPTH_WRITE_MASK_ALL
+                                                       : D3D12_DEPTH_WRITE_MASK_ZERO;
+    pso.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso.NumRenderTargets = second == DXGI_FORMAT_UNKNOWN ? 1u : 2u;
+    pso.RTVFormats[0] = color;
+    pso.RTVFormats[1] = second;
+    pso.DSVFormat = write_depth ? s.depth_format : DXGI_FORMAT_UNKNOWN;
+    pso.SampleDesc.Count = 1u;
+    hr = s.device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pipeline));
+    if (FAILED(hr)) error = hr_text(hr, entry);
+    return SUCCEEDED(hr);
+}
+
+bool ensure_scene_texture(Dx12GeState &s, CloudRenderTarget &target, DXGI_FORMAT format,
+                          UINT width, UINT height, std::string &error) {
+    if (target.image && target.width == width && target.height == height) return true;
+    if (target.image && !wait_for_gpu(s, error)) return false;
+    if (!target.image && (s.next_rtv >= kFramebufferTargetCapacity || s.next_srv >= kSrvCapacity)) {
+            error = "DX12 temporal descriptor capacity exhausted";
+            return false;
+    }
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 1u;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1u;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    ComPtr<ID3D12Resource> image;
+    const HRESULT hr = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+        &desc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&image));
+    if (FAILED(hr)) { error = hr_text(hr, "CreateCommittedResource(DX12 temporal image)"); return false; }
+    if (!target.image) {
+        target.rtv_index = s.next_rtv++;
+        target.srv_index = allocate_target_srv(s);
+        if (target.srv_index == 0u) {
+            error = "DX12 temporal SRV descriptor capacity exhausted";
+            return false;
+        }
+    }
+    target.width = width;
+    target.height = height;
+    target.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    target.image = std::move(image);
+    s.device->CreateRenderTargetView(target.image.Get(), nullptr, rtv_cpu(s, target.rtv_index));
+    s.device->CreateShaderResourceView(target.image.Get(), nullptr, srv_cpu(s, target.srv_index));
+    return true;
+}
+
+bool ensure_temporal_pipeline(Dx12GeState &s, std::string &error) {
+    if (s.temporal.pipeline) return true;
+    if (!s.present_vertex_shader || !s.root_signature) {
+        error = "DX12 base shaders unavailable for temporal motion pipeline";
+        return false;
+    }
+    ComPtr<ID3DBlob> shader, errors;
+    const HRESULT compiled = D3DCompile(kDx12TemporalShader, sizeof(kDx12TemporalShader) - 1u,
+        "VCSNative DX12 temporal inputs", nullptr, nullptr, "MotionPS", "ps_5_1",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS, 0u, &shader, &errors);
+    if (FAILED(compiled)) {
+        error = errors ? static_cast<const char *>(errors->GetBufferPointer())
+                       : hr_text(compiled, "MotionPS");
+        return false;
+    }
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature = s.root_signature.Get();
+    pso.VS = {s.present_vertex_shader->GetBufferPointer(),
+              s.present_vertex_shader->GetBufferSize()};
+    pso.PS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+    pso.SampleMask = UINT_MAX;
+    pso.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pso.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pso.RasterizerState.DepthClipEnable = TRUE;
+    pso.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso.DepthStencilState.DepthEnable = FALSE;
+    pso.DepthStencilState.StencilEnable = FALSE;
+    pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso.NumRenderTargets = 2u;
+    pso.RTVFormats[0] = DXGI_FORMAT_R16G16_FLOAT;
+    pso.RTVFormats[1] = DXGI_FORMAT_R32_FLOAT;
+    pso.SampleDesc.Count = 1u;
+    const HRESULT created = s.device->CreateGraphicsPipelineState(
+        &pso, IID_PPV_ARGS(&s.temporal.pipeline));
+    if (FAILED(created)) {
+        error = hr_text(created, "CreateGraphicsPipelineState(DX12 motion/depth)");
+        return false;
+    }
+    return true;
+}
+
+bool create_temporal_targets(Dx12GeState &s, std::string &error) {
+    auto &temporal = s.temporal;
+    if (!ensure_scene_texture(s, temporal.motion, DXGI_FORMAT_R16G16_FLOAT, s.target_width, s.target_height, error) ||
+        !ensure_scene_texture(s, temporal.depth, DXGI_FORMAT_R32_FLOAT, s.target_width, s.target_height, error))
+        return false;
+    if (!temporal.diagnostic || temporal.probe) return true;
+
+    UINT64 offset = 0;
+    ID3D12Resource *inputs[]{temporal.motion.image.Get(), temporal.depth.image.Get()};
+    for (unsigned i = 0; i < 2; ++i) {
+        const D3D12_RESOURCE_DESC info = inputs[i]->GetDesc();
+        UINT64 bytes = 0;
+        s.device->GetCopyableFootprints(&info, 0u, 1u, offset, &temporal.footprint[i],
+                                        nullptr, nullptr, &bytes);
+        offset += bytes;
+        offset = (offset + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1u) &
+                 ~UINT64(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1u);
+    }
+    temporal.probe_bytes = offset;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = temporal.probe_bytes;
+    buffer.Height = 1u;
+    buffer.DepthOrArraySize = 1u;
+    buffer.MipLevels = 1u;
+    buffer.SampleDesc.Count = 1u;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const HRESULT hr = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+        &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&temporal.probe));
+    if (FAILED(hr)) error = hr_text(hr, "CreateCommittedResource(DX12 temporal probe)");
+    return SUCCEEDED(hr);
+}
+
+bool load_dx12_dlss(Dx12GeState &s) {
+    auto &temporal = s.temporal;
+    DXGI_ADAPTER_DESC1 adapter{};
+    if (FAILED(s.adapter->GetDesc1(&adapter)) || adapter.VendorId != 0x10deu) return false;
+    temporal.dlss_module = LoadLibraryExW(L"VcsDx12DlssBridge.dll", nullptr,
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!temporal.dlss_module) return false;
+    const auto supported = reinterpret_cast<Dx12DlssSupported>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssSupported"));
+    temporal.dlss_initialize = reinterpret_cast<Dx12DlssInitialize>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssInitialize"));
+    temporal.dlss_evaluate = reinterpret_cast<Dx12DlssEvaluate>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssEvaluate"));
+    temporal.dlss_release_feature = reinterpret_cast<Dx12DlssReleaseFeature>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssReleaseFeature"));
+    temporal.dlss_shutdown = reinterpret_cast<Dx12DlssShutdown>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssShutdown"));
+    temporal.dlss_close_process = reinterpret_cast<Dx12DlssShutdown>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssCloseProcess"));
+
+    auto &fg = s.dlss_fg;
+    fg.query_supported = reinterpret_cast<Dx12DlssFgSupported>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssFgSupported"));
+    fg.initialize = reinterpret_cast<Dx12DlssFgInitialize>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssFgInitialize"));
+    fg.evaluate = reinterpret_cast<Dx12DlssFgEvaluate>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssFgEvaluate"));
+    fg.shutdown = reinterpret_cast<Dx12DlssFgShutdown>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssFgShutdown"));
+    fg.close_process = reinterpret_cast<Dx12DlssFgShutdown>(
+        GetProcAddress(temporal.dlss_module, "VcsDx12DlssFgCloseProcess"));
+
+    const auto directory = vcs_configuration().source_path.parent_path().wstring();
+    if (fg.query_supported && fg.initialize && fg.evaluate && fg.shutdown) {
+        fg.supported = fg.query_supported(s.adapter.Get(), directory.c_str(), &s.report.dlss_fg_support_code);
+        s.report.dlss_fg_supported = fg.supported;
+        if (!fg.supported && !fg.logged_unavailable) {
+            fg.logged_unavailable = true;
+            runtime_log_line("dx12 NVIDIA DLSS-FG unavailable on adapter (NGX support=" +
+                std::to_string(s.report.dlss_fg_support_code) +
+                "; requires RTX 40/50 hardware Optical Flow); using XeSS-FG provider");
+        }
+    }
+    return supported && temporal.dlss_initialize && temporal.dlss_evaluate && temporal.dlss_shutdown &&
+           supported(s.adapter.Get(), directory.c_str());
+}
+
+void compute_dx12_render_dimensions(Dx12GeState &s, const VcsConfiguration &config,
+                                    InternalResolutionDimensions &internal_out,
+                                    InternalResolutionDimensions &target_out) {
+    auto &temporal = s.temporal;
+    const auto internal = resolve_internal_resolution(config.rendering);
+    internal_out = internal;
+    auto dims = internal;
+    if (temporal.reconstructing() || config.rendering.fsr1 != Fsr1Quality::Off) {
+        auto display = config.display;
+        if (display.fullscreen) display.resolution_mode = DisplayResolutionMode::Desktop;
+        const auto output = resolve_display_surface_dimensions(display);
+        const auto fsr_ratio = [](Fsr1Quality quality) {
+            return quality == Fsr1Quality::Balanced ? 1.7f : quality == Fsr1Quality::Quality ? 1.5f : 1.3f;
+        };
+        if (temporal.reconstructing()) {
+            const float ratio = temporal.fsr_quality != Fsr1Quality::Off ? fsr_ratio(temporal.fsr_quality) :
+                temporal.dlss_quality == DlssQuality::Balanced ? 1.724f :
+                temporal.dlss_quality == DlssQuality::Quality ? 1.5f : 1.0f;
+            const auto sizes = dx12_upscale_dimensions(output.width, output.height, ratio,
+                kReferenceWidth, kReferenceHeight);
+            s.composition_width = sizes.composition_width;
+            s.composition_height = sizes.composition_height;
+            temporal.upscale_output_width = sizes.upscale_output_width;
+            temporal.upscale_output_height = sizes.upscale_output_height;
+            s.world_canvas_width = sizes.world_canvas_width;
+            s.world_canvas_height = sizes.world_canvas_height;
+            s.composed_canvas_width = sizes.composed_canvas_width;
+            s.composed_canvas_height = sizes.composed_canvas_height;
+            dims.width = sizes.target_width;
+            dims.height = sizes.target_height;
+        } else {
+            const float ratio = fsr_ratio(config.rendering.fsr1);
+            dims.width = std::max(kReferenceWidth, static_cast<UINT>(output.width / ratio + 0.5f));
+            dims.height = std::max(kReferenceHeight, static_cast<UINT>(output.height / ratio + 0.5f));
+        }
+    }
+    s.target_width = std::max<std::uint32_t>(1u, dims.width);
+    s.target_height = std::max<std::uint32_t>(1u, dims.height);
+    if (!temporal.reconstructing()) {
+        s.composition_width = s.target_width;
+        s.composition_height = s.target_height;
+        s.world_canvas_width = s.target_width;
+        s.world_canvas_height = s.target_height;
+        s.composed_canvas_width = s.target_width;
+        s.composed_canvas_height = s.target_height;
+        if (temporal.dlss_context) {
+            temporal.upscale_output_width = s.target_width * 3u / 2u;
+            temporal.upscale_output_height = s.target_height * 3u / 2u;
+        }
+    }
+    target_out = dims;
+}
+
+bool initialize_dx12_dlss(Dx12GeState &s, std::string &error) {
+    auto &temporal = s.temporal;
+    if (!s.report.dlss_available) { error = "DX12 DLSS bridge or adapter is unavailable"; return false; }
+    if (temporal.dlss_context) return true;
+    const auto directory = vcs_configuration().source_path.parent_path().wstring();
+    temporal.dlss_context = temporal.dlss_initialize(s.device.Get(), directory.c_str());
+    if (!temporal.dlss_context) { error = "DX12 NGX initialization failed"; return false; }
+    return true;
+}
+
+bool ensure_dlss_fg_targets(Dx12GeState &s, std::string &error) {
+    auto &fg = s.dlss_fg;
+    if (!s.swap_width || !s.swap_height) return false;
+    D3D12_HEAP_PROPERTIES default_heap{};
+    default_heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    if (!fg.real_backbuffer || fg.real_width != s.swap_width || fg.real_height != s.swap_height) {
+        if (fg.real_backbuffer && !wait_for_gpu(s, error)) return false;
+        if (!fg.real_backbuffer && s.next_rtv >= kFramebufferTargetCapacity) {
+            error = "DX12 DLSS-FG RTV descriptor capacity exhausted";
+            return false;
+        }
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = s.swap_width;
+        desc.Height = s.swap_height;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.Format = kColorFormat;
+        desc.SampleDesc.Count = 1u;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ComPtr<ID3D12Resource> resource;
+        const HRESULT hr = s.device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE,
+            &desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&resource));
+        if (FAILED(hr)) { error = hr_text(hr, "CreateCommittedResource(DX12 DLSS-FG real)"); return false; }
+        if (!fg.real_backbuffer) fg.real_rtv_index = s.next_rtv++;
+        fg.real_backbuffer = std::move(resource);
+        fg.real_width = s.swap_width;
+        fg.real_height = s.swap_height;
+        s.device->CreateRenderTargetView(fg.real_backbuffer.Get(), nullptr, rtv_cpu(s, fg.real_rtv_index));
+    }
+    if (!fg.interp_backbuffer || fg.interp_width != s.swap_width || fg.interp_height != s.swap_height) {
+        if (fg.interp_backbuffer && !wait_for_gpu(s, error)) return false;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Width = s.swap_width;
+        desc.Height = s.swap_height;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.Format = kColorFormat;
+        desc.SampleDesc.Count = 1u;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        ComPtr<ID3D12Resource> resource;
+        const HRESULT hr = s.device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE,
+            &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&resource));
+        if (FAILED(hr)) { error = hr_text(hr, "CreateCommittedResource(DX12 DLSS-FG interp)"); return false; }
+        fg.interp_backbuffer = std::move(resource);
+        fg.interp_width = s.swap_width;
+        fg.interp_height = s.swap_height;
+    }
+    if (!fg.disable_flag) {
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 256u;
+        desc.Height = 1u;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1u;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        const HRESULT hr = s.device->CreateCommittedResource(&default_heap, D3D12_HEAP_FLAG_NONE,
+            &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&fg.disable_flag));
+        if (FAILED(hr)) { error = hr_text(hr, "CreateCommittedResource(DX12 DLSS-FG flag)"); return false; }
+    }
+    return true;
+}
+
+bool ensure_frame_generation_resources(Dx12GeState &s, std::string &error) {
+    if (s.sample_count != 1u) {
+        error = "A geração de quadros requer MSAA desligado no DirectX 12.";
+        return false;
+    }
+    s.temporal.enabled = true;
+    if (!ensure_temporal_pipeline(s, error) ||
+        !create_temporal_targets(s, error) ||
+        !ensure_scene_resolve_root(s, error))
+        return false;
+    if (auto *world = find_framebuffer_target(s, kVcsWorldFramebuffer);
+        world != nullptr && world->depth_srv_index == 0u) {
+        if (!wait_for_gpu(s, error)) return false;
+        const auto saved_logical_w = world->logical_width;
+        const auto saved_logical_h = world->logical_height;
+        const auto saved_w = world->width;
+        const auto saved_h = world->height;
+        const auto saved_epoch = world->last_render_epoch;
+        recycle_target_srv_idle(s, world->srv_index);
+        recycle_target_srv_idle(s, world->feedback_srv_index);
+        recycle_target_srv_idle(s, world->depth_srv_index);
+        *world = {};
+        if (!create_framebuffer_target(s, *world, kVcsWorldFramebuffer, saved_w, saved_h, true, error))
+            return false;
+        world->logical_width = saved_logical_w;
+        world->logical_height = saved_logical_h;
+        world->last_render_epoch = saved_epoch;
+    }
+    if (!ensure_scene_texture(s, s.xefg.scene_color, kColorFormat, s.world_canvas_width, s.world_canvas_height, error))
+        return false;
+    if (!s.xefg.inputs_pipeline &&
+        !create_scene_pipeline(s, kDx12XeFgSceneShader, sizeof(kDx12XeFgSceneShader) - 1u,
+            "XeFgInputsPS", DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R32_FLOAT, false, s.xefg.inputs_pipeline, error))
+        return false;
+    if (!s.xefg.color_pipeline &&
+        !create_scene_pipeline(s, kDx12XeFgSceneShader, sizeof(kDx12XeFgSceneShader) - 1u,
+            "XeFgColorPS", kColorFormat, DXGI_FORMAT_UNKNOWN, false, s.xefg.color_pipeline, error))
+        return false;
+    return true;
+}
+
+bool configure_frame_generation(Dx12GeState &s, bool enabled, std::string &error) {
+    auto &dlss = s.dlss_fg;
+    const auto provider = dx12_frame_provider(enabled, dlss.supported, s.xefg.available, [&] {
+        if (dlss.context) return true;
+        const auto directory = vcs_configuration().source_path.parent_path().wstring();
+        dlss.context = dlss.initialize(s.device.Get(), directory.c_str());
+        if (dlss.context) return true;
+        dlss.supported = false;
+        s.report.dlss_fg_supported = false;
+        s.report.frame_generation_available = s.xefg.available;
+        runtime_log_line(s.xefg.available ? "dx12 NVIDIA DLSS-FG init failed; falling back to XeSS-FG"
+                                          : "dx12 NVIDIA DLSS-FG init failed; frame generation unavailable");
+        return false;
+    });
+    const bool active = provider != Dx12FrameProvider::Off;
+    if (active && !ensure_frame_generation_resources(s, error)) return false;
+    s.temporal.enabled = s.temporal.diagnostic || s.temporal.reconstructing() || active;
+    const bool use_xess = provider == Dx12FrameProvider::XeSS;
+    const bool use_dlss = provider == Dx12FrameProvider::Dlss;
+    // Release the old proxy before selecting its replacement. Live changes and
+    // a full reconfiguration must use the same order, including NGX fallback.
+    const bool replace = s.swapchain && (s.xefg.requested != use_xess || dlss.requested != use_dlss);
+    const HWND window = s.native_window;
+    if (replace) ge_gpu_backend_set_native_window(nullptr);
+    s.xefg.requested = use_xess;
+    dlss.requested = use_dlss;
+    if (!use_xess) close_xefg_context(s.xefg);
+    if (replace) ge_gpu_backend_set_native_window(window);
+    return true;
+}
+
+bool create_upscale_targets(Dx12GeState &s, std::string &error) {
+    auto &temporal = s.temporal;
+    D3D12_RESOURCE_DESC output{};
+    output.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    output.Width = temporal.upscale_output_width;
+    output.Height = temporal.upscale_output_height;
+    output.DepthOrArraySize = 1u;
+    output.MipLevels = 1u;
+    output.Format = kColorFormat;
+    output.SampleDesc.Count = 1u;
+    output.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    const HRESULT hr = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+        &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&temporal.upscale_output));
+    if (FAILED(hr)) { error = hr_text(hr, "CreateCommittedResource(DX12 upscaler output)"); return false; }
+    temporal.upscale_output_srv = allocate_target_srv(s);
+    if (temporal.upscale_output_srv == 0u) {
+        error = "DX12 upscaler descriptor capacity exhausted";
+        return false;
+    }
+    s.device->CreateShaderResourceView(temporal.upscale_output.Get(), nullptr,
+        srv_cpu(s, temporal.upscale_output_srv));
+
+    if (temporal.reconstructing() &&
+        ((!temporal.resolve_pipeline &&
+          !create_scene_pipeline(s, kDx12ResolveSceneShader, sizeof(kDx12ResolveSceneShader) - 1u,
+              "ResolveScenePS", kColorFormat, DXGI_FORMAT_UNKNOWN, true, temporal.resolve_pipeline, error)) ||
+         !create_framebuffer_target(s, temporal.composed_world, kVcsWorldFramebuffer,
+             s.composed_canvas_width, s.composed_canvas_height, false, error))) return false;
+    if (!temporal.diagnostic) return true;
+    s.device->GetCopyableFootprints(&output, 0u, 1u, 0u, &temporal.upscale_footprint,
+                                   nullptr, nullptr, &temporal.upscale_probe_bytes);
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Width = temporal.upscale_probe_bytes;
+    buffer.Height = 1u;
+    buffer.DepthOrArraySize = 1u;
+    buffer.MipLevels = 1u;
+    buffer.SampleDesc.Count = 1u;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const HRESULT probe_hr = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+        &buffer, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&temporal.upscale_probe));
+    if (FAILED(probe_hr)) error = hr_text(probe_hr, "CreateCommittedResource(DX12 upscaler readback)");
+    return SUCCEEDED(probe_hr);
+}
+
+void resolve_reconstructed_world(Dx12GeState &s, const Dx12FramebufferTarget &world,
+                                 const std::array<float, 2> &jitter) {
+    auto &temporal = s.temporal;
+    auto &destination = temporal.composed_world;
+    transition(s.list.Get(), temporal.upscale_output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    prepare_target_for_render(s, destination);
+    const auto rtv = rtv_cpu(s, destination.rtv_index);
+    const auto dsv = dsv_cpu(s, destination.dsv_index);
+    s.list->OMSetRenderTargets(1u, &rtv, FALSE, &dsv);
+    s.list->SetGraphicsRootSignature(temporal.resolve_root.Get());
+    ID3D12DescriptorHeap *heaps[]{s.srv_heap.Get()};
+    s.list->SetDescriptorHeaps(1u, heaps);
+    s.list->SetGraphicsRootDescriptorTable(0u, srv_gpu(s, temporal.upscale_output_srv));
+    s.list->SetGraphicsRootDescriptorTable(1u, srv_gpu(s, world.srv_index));
+    s.list->SetGraphicsRootDescriptorTable(2u, srv_gpu(s, temporal.depth.srv_index));
+    s.list->SetGraphicsRoot32BitConstants(3u, 2u, jitter.data(), 0u);
+    s.list->SetPipelineState(temporal.resolve_pipeline.Get());
+    set_present_viewport(s, {0, 0, static_cast<int>(temporal.upscale_output_width),
+                             static_cast<int>(temporal.upscale_output_height)});
+    s.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    s.list->DrawInstanced(3u, 1u, 0u, 0u);
+    s.list->OMSetRenderTargets(0u, nullptr, FALSE, nullptr);
+    resolve_target_for_sampling(s, destination, false);
+    transition(s.list.Get(), temporal.upscale_output.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    destination.logical_width = world.logical_width;
+    destination.logical_height = world.logical_height;
+    destination.last_render_epoch = world.last_render_epoch;
+}
+
+void evaluate_upscaler(Dx12GeState &s, Dx12FramebufferTarget &world,
+                       const CloudCameraCandidate &camera, const std::array<float, 2> &jitter,
+                       bool reset, bool readback) {
+    auto &temporal = s.temporal;
+    const bool use_fsr = temporal.fsr_quality != Fsr1Quality::Off;
+    const bool use_dlss = !use_fsr && temporal.dlss_context && temporal.dlss_evaluate &&
+        (temporal.dlss_quality != DlssQuality::Off || temporal.diagnostic);
+    if (!use_dlss && !use_fsr) return;
+    resolve_target_for_sampling(s, world, false);
+    ID3D12Resource *inputs[]{world.color.Get(), temporal.depth.image.Get(), temporal.motion.image.Get()};
+    for (auto *image : inputs)
+        transition(s.list.Get(), image, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    auto *output = temporal.upscale_output.Get();
+    const auto render_width = std::min(s.target_width, world.width);
+    const auto render_height = std::min(s.target_height, world.height);
+    const auto output_width = temporal.upscale_output_width;
+    const auto output_height = temporal.upscale_output_height;
+    const char *label = use_fsr ? "dx12 FSR temporal" : "dx12 DLSS";
+    std::string error;
+    bool evaluated = false;
+    if (use_fsr) {
+        const auto &p = camera.projection;
+        const float first = std::abs(p[14] / (-p[11] - p[10]));
+        const float second = std::abs(p[14] / (p[11] - p[10]));
+        const float near_plane = std::clamp(std::min(first, second), 0.01f, 10.0f);
+        const float far_plane = std::clamp(std::max(first, second), near_plane + 1.0f, 10000.0f);
+        const float fov = 2.0f * std::atan(1.0f / std::abs(p[5]));
+        const auto now = std::chrono::steady_clock::now();
+        const float ms = reset ? 16.67f : std::clamp(
+            std::chrono::duration<float, std::milli>(now - temporal.last_evaluation).count(), 1.0f, 100.0f);
+        temporal.last_evaluation = now;
+        const Dx12FsrFrame frame{inputs[0], inputs[1], inputs[2], output, render_width, render_height,
+            output_width, output_height, jitter[0], jitter[1], ms, near_plane, far_plane, fov, reset};
+        evaluated = temporal.fsr.evaluate(s.list.Get(), frame, error);
+    } else {
+        const Dx12DlssFrame frame{inputs[0], inputs[1], inputs[2], output, render_width, render_height,
+            output_width, output_height, jitter[0], jitter[1], static_cast<unsigned>(temporal.dlss_quality), reset};
+        evaluated = temporal.dlss_evaluate(temporal.dlss_context, s.list.Get(), &frame);
+        if (!evaluated) error = "NGX rejected the world inputs";
+    }
+    if (evaluated) {
+        ++temporal.upscale_frames;
+        if (temporal.upscale_frames == 1 || temporal.upscale_frames % 120 == 0)
+            runtime_log_line(std::string(label) + " evaluated world frame=" + std::to_string(temporal.upscale_frames) +
+                " output=" + std::to_string(output_width) + "x" + std::to_string(output_height));
+        if (readback && temporal.upscale_probe) {
+            transition(s.list.Get(), output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                       D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION source{output, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            D3D12_TEXTURE_COPY_LOCATION destination{temporal.upscale_probe.Get(),
+                                                   D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            destination.PlacedFootprint = temporal.upscale_footprint;
+            s.list->CopyTextureRegion(&destination, 0u, 0u, 0u, &source, nullptr);
+            transition(s.list.Get(), output, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+    } else {
+        temporal.dlss_evaluate = nullptr;
+        temporal.dlss_quality = DlssQuality::Off;
+        temporal.fsr_quality = Fsr1Quality::Off;
+        s.report.dlss_active = false;
+        s.report.fsr_temporal_active = false;
+        runtime_log_error(label, error);
+    }
+    for (auto *image : inputs)
+        transition(s.list.Get(), image, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (evaluated && temporal.resolve_pipeline) {
+        resolve_reconstructed_world(s, world, jitter);
+        s.report.dlss_active = !use_fsr;
+        s.report.fsr_temporal_active = use_fsr;
+    }
+}
+
+bool record_temporal_inputs(Dx12GeState &s, const CloudCameraCandidate &camera,
+                            const std::array<float, 2> &jitter) {
+    auto &temporal = s.temporal;
+    auto *world = find_framebuffer_target(s, camera.target);
+    if (!world || !world->depth_srv_index || world->last_render_epoch != s.frame_epoch ||
+        !world->logical_width || !world->logical_height) return false;
+    const auto world_to_clip = ge_temporal_world_to_clip(camera.view, camera.projection,
+        camera.viewport, camera.depth_viewport, world->logical_width, world->logical_height);
+    GeTemporalMatrix clip_to_world;
+    if (!ge_temporal_inverse(world_to_clip, clip_to_world)) {
+        temporal.epoch = 0;
+        return false;
+    }
+    const std::array<float, 3> forward{camera.view[2], camera.view[5], camera.view[8]};
+    float camera_distance_squared = 0.0f;
+    float forward_dot = 0.0f;
+    for (unsigned axis = 0; axis < 3; ++axis) {
+        const float delta = camera.camera_position[axis] - temporal.previous_position[axis];
+        camera_distance_squared += delta * delta;
+        forward_dot += forward[axis] * temporal.previous_forward[axis];
+    }
+    // A teleport or a snap to a different view invalidates the temporal history.
+    const bool camera_cut = camera_distance_squared > 2500.0f || forward_dot < 0.5f;
+    const bool reset = temporal.epoch == 0 || s.frame_epoch - temporal.epoch > 2 || camera_cut ||
+        temporal.logical_width != world->logical_width || temporal.logical_height != world->logical_height;
+    temporal.probe_reset = reset;
+    struct Reprojection {
+        GeTemporalMatrix previous_from_current;
+        std::array<float, 2> jitter;
+        std::uint32_t reset;
+    } reprojection{ge_temporal_multiply(temporal.previous_world_to_clip, clip_to_world),
+                    jitter, reset ? 1u : 0u};
+    temporal.previous_world_to_clip = world_to_clip;
+    temporal.previous_position = camera.camera_position;
+    temporal.previous_forward = forward;
+    temporal.logical_width = world->logical_width;
+    temporal.logical_height = world->logical_height;
+    temporal.epoch = s.frame_epoch;
+
+    ++temporal.scene_frames;
+    const bool readback = temporal.probe && (temporal.scene_frames == 1 || temporal.scene_frames % 30 == 0);
+    s.list->OMSetRenderTargets(0u, nullptr, FALSE, nullptr);
+    transition(s.list.Get(), world->depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE,
+               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    CloudRenderTarget *outputs[]{&temporal.motion, &temporal.depth};
+    D3D12_CPU_DESCRIPTOR_HANDLE views[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        auto &target = *outputs[i];
+        views[i] = rtv_cpu(s, target.rtv_index);
+        transition(s.list.Get(), target.image.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+    s.list->OMSetRenderTargets(2u, views, FALSE, nullptr);
+    s.list->SetGraphicsRootSignature(s.root_signature.Get());
+    ID3D12DescriptorHeap *heaps[]{s.srv_heap.Get(), s.sampler_heap.Get()};
+    s.list->SetDescriptorHeaps(2u, heaps);
+    s.list->SetGraphicsRootDescriptorTable(0u, srv_gpu(s, world->depth_srv_index));
+    s.list->SetGraphicsRoot32BitConstants(3u, sizeof(reprojection) / sizeof(std::uint32_t), &reprojection, 0u);
+    s.list->SetPipelineState(temporal.pipeline.Get());
+    set_present_viewport(s, {0, 0, static_cast<int>(s.target_width), static_cast<int>(s.target_height)});
+    s.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    s.list->DrawInstanced(3u, 1u, 0u, 0u);
+    s.list->OMSetRenderTargets(0u, nullptr, FALSE, nullptr);
+    transition(s.list.Get(), world->depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+               D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    for (unsigned i = 0; i < 2; ++i) {
+        auto *image = outputs[i]->image.Get();
+        auto resource_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (readback) {
+            transition(s.list.Get(), image, resource_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            resource_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            D3D12_TEXTURE_COPY_LOCATION src{image, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+            D3D12_TEXTURE_COPY_LOCATION dst{temporal.probe.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+            dst.PlacedFootprint = temporal.footprint[i];
+            s.list->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
+        }
+        transition(s.list.Get(), image, resource_state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    }
+    evaluate_upscaler(s, *world, camera, jitter, reset, readback);
+    if (s.xefg.requested || s.dlss_fg.requested) {
+        auto &fg = s.xefg;
+        fg.scene_upscaled = temporal.composed_world.last_render_epoch == s.frame_epoch;
+        if (!fg.scene_upscaled && fg.scene_color.image &&
+            fg.scene_color.width == world->width && fg.scene_color.height == world->height) {
+            resolve_target_for_sampling(s, *world, false);
+            transition(s.list.Get(), world->color.Get(), world->color_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(s.list.Get(), fg.scene_color.image.Get(), fg.scene_color.state,
+                       D3D12_RESOURCE_STATE_COPY_DEST);
+            s.list->CopyResource(fg.scene_color.image.Get(), world->color.Get());
+            transition(s.list.Get(), world->color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, world->color_state);
+            transition(s.list.Get(), fg.scene_color.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            fg.scene_color.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+        fg.world_epoch = world->last_render_epoch;
+        fg.reset_world = reset;
+        fg.camera = camera;
+        fg.world_jitter = jitter;
+    }
+    return readback;
+}
+
+void log_temporal_probe(Dx12GeState &s, UINT64 fence_value) {
+    const auto &temporal = s.temporal;
+    std::string error;
+    if (!wait_for_fence(s, fence_value, error)) {
+        runtime_log_error("dx12 temporal probe", error);
+        return;
+    }
+    void *mapped = nullptr;
+    const D3D12_RANGE read{0u, static_cast<SIZE_T>(temporal.probe_bytes)};
+    if (FAILED(temporal.probe->Map(0u, &read, &mapped)) || !mapped) return;
+    const auto *base = static_cast<const std::byte *>(mapped);
+    unsigned covered = 0, moving = 0, invalid = 0;
+    for (unsigned y = 0; y < s.target_height; ++y) {
+        const auto *motion = reinterpret_cast<const std::uint16_t *>(base +
+            temporal.footprint[0].Offset + y * temporal.footprint[0].Footprint.RowPitch);
+        const auto *depth = reinterpret_cast<const float *>(base +
+            temporal.footprint[1].Offset + y * temporal.footprint[1].Footprint.RowPitch);
+        for (unsigned x = 0; x < s.target_width; ++x) {
+            if (!std::isfinite(depth[x]) || depth[x] < 0.0f || depth[x] > 1.0f ||
+                (motion[2 * x] & 0x7c00u) == 0x7c00u || (motion[2 * x + 1] & 0x7c00u) == 0x7c00u)
+                ++invalid;
+            if (depth[x] > 0.0f) ++covered;
+            if (((motion[2 * x] | motion[2 * x + 1]) & 0x7fffu) != 0u) ++moving;
+        }
+    }
+    const D3D12_RANGE no_write{0u, 0u};
+    temporal.probe->Unmap(0u, &no_write);
+    runtime_log_line("dx12 temporal frame=" + std::to_string(temporal.scene_frames) +
+        " depth_pixels=" + std::to_string(covered) + " motion_pixels=" + std::to_string(moving) +
+        " invalid_pixels=" + std::to_string(invalid) +
+        " reset=" + std::to_string(temporal.probe_reset));
+
+    if (temporal.upscale_probe && (temporal.reconstructing() || temporal.dlss_evaluate)) {
+        const D3D12_RANGE output_read{0u, static_cast<SIZE_T>(temporal.upscale_probe_bytes)};
+        if (SUCCEEDED(temporal.upscale_probe->Map(0u, &output_read, &mapped)) && mapped) {
+            const auto *pixels = static_cast<const std::uint8_t *>(mapped);
+            unsigned nonblack = 0u;
+            for (unsigned y = 0; y < temporal.upscale_output_height; ++y) {
+                const auto *row = pixels + temporal.upscale_footprint.Offset +
+                    y * temporal.upscale_footprint.Footprint.RowPitch;
+                for (unsigned x = 0; x < temporal.upscale_output_width; ++x)
+                    if (row[x * 4u] || row[x * 4u + 1u] || row[x * 4u + 2u]) ++nonblack;
+            }
+            temporal.upscale_probe->Unmap(0u, &no_write);
+            runtime_log_line(std::string("dx12 ") + temporal.upscaler_name() + " readback frame=" +
+                std::to_string(temporal.upscale_frames) +
+                " colored_pixels=" + std::to_string(nonblack));
+        }
+    }
+}
+
+bool scene_copy_crop(const Dx12GeState &s, const Dx12Batch &batch, const Dx12FramebufferTarget &target,
+                     std::array<float, 4> &crop) {
+    if (!batch.draw.through || !batch.framebuffer_feedback || batch.feedback_address != kVcsWorldFramebuffer ||
+        batch.draw.texture_width != kVcsWorldCanvasSize || batch.draw.texture_height != kVcsWorldCanvasSize ||
+        batch.draw.clear_mode || batch.first_vertex >= s.vertices.size() ||
+        batch.vertex_count > s.vertices.size() - batch.first_vertex ||
+        !target.logical_width || !target.logical_height) return false;
+    const auto &origin = s.vertices[batch.first_vertex];
+    float du = 0.0f, dv = 0.0f;
+    for (const auto &vertex : std::span(s.vertices).subspan(batch.first_vertex, batch.vertex_count)) {
+        if (std::abs(vertex.x - origin.x) > 1.0f) du = (vertex.u - origin.u) / (vertex.x - origin.x);
+        if (std::abs(vertex.y - origin.y) > 1.0f) dv = (vertex.v - origin.v) / (vertex.y - origin.y);
+    }
+    crop = {origin.u - origin.x * du, origin.v - origin.y * dv,
+            target.logical_width * du, target.logical_height * dv};
+    return std::isfinite(crop[0]) && std::isfinite(crop[1]) &&
+           crop[2] >= 0.25f && crop[2] <= 1.05f && crop[3] >= 0.25f && crop[3] <= 1.05f;
+}
+
+bool record_xefg_inputs(Dx12GeState &s, const Dx12Batch &batch, const Dx12FramebufferTarget &target,
+                         Dx12FramebufferTarget *current_target) {
+    auto &fg = s.xefg;
+    if ((!fg.proxy_active && !s.dlss_fg.requested) || fg.composite_ready || !fg.world_epoch ||
+        fg.world_epoch == fg.last_tagged_world || fg.world_epoch != s.temporal.epoch ||
+        s.frame_epoch - fg.world_epoch > 2u ||
+        !s.temporal.resolve_root || !fg.inputs_pipeline || !fg.color_pipeline) return false;
+    std::array<float, 4> crop{};
+    if (!scene_copy_crop(s, batch, target, crop)) return false;
+
+    const auto region = calculate_presentation_rectangle(
+        s.swap_width, s.swap_height, target.width, target.height,
+        vcs_configuration().display.aspect_mode, vcs_configuration().display.integer_scale);
+    const auto *world_target = find_framebuffer_target(s, kVcsWorldFramebuffer);
+    const float world_w = static_cast<float>(std::max<UINT>(1u, world_target ? world_target->width : s.target_width));
+    const float world_h = static_cast<float>(std::max<UINT>(1u, world_target ? world_target->height : s.target_height));
+    const float scale_u = world_w / static_cast<float>(std::max<UINT>(1u, s.target_width));
+    const float scale_v = world_h / static_cast<float>(std::max<UINT>(1u, s.target_height));
+    const std::array<float, 4> active_crop{
+        crop[0] * scale_u, crop[1] * scale_v, crop[2] * scale_u, crop[3] * scale_v};
+    const UINT active_max_w = fg.scene_upscaled
+        ? s.composition_width
+        : std::max<UINT>(1u, static_cast<UINT>(world_w) * kReferenceWidth / kVcsWorldCanvasSize);
+    const UINT active_max_h = fg.scene_upscaled
+        ? s.composition_height
+        : std::max<UINT>(1u, static_cast<UINT>(world_h) * kReferenceHeight / kVcsWorldCanvasSize);
+    const UINT input_width = std::min(static_cast<UINT>(std::max(1, region.width)), active_max_w);
+    const UINT input_height = std::min(static_cast<UINT>(std::max(1, region.height)), active_max_h);
+    std::string error;
+    if (!ensure_scene_texture(s, fg.motion, DXGI_FORMAT_R16G16_FLOAT, input_width, input_height, error) ||
+        !ensure_scene_texture(s, fg.depth, DXGI_FORMAT_R32_FLOAT, input_width, input_height, error) ||
+        !ensure_scene_texture(s, fg.color, kColorFormat, s.swap_width, s.swap_height, error)) {
+        runtime_log_error("dx12 XeSS-FG inputs", error);
+        return false;
+    }
+
+    if (current_target) resolve_target_for_sampling(s, *current_target, false);
+    s.list->OMSetRenderTargets(0u, nullptr, FALSE, nullptr);
+    s.list->SetGraphicsRootSignature(s.temporal.resolve_root.Get());
+    ID3D12DescriptorHeap *heaps[]{s.srv_heap.Get()};
+    s.list->SetDescriptorHeaps(1u, heaps);
+    const auto color_srv = fg.scene_upscaled ? s.temporal.upscale_output_srv : fg.scene_color.srv_index;
+    s.list->SetGraphicsRootDescriptorTable(0u, srv_gpu(s, color_srv));
+    s.list->SetGraphicsRootDescriptorTable(1u, srv_gpu(s, s.temporal.depth.srv_index));
+    s.list->SetGraphicsRootDescriptorTable(2u, srv_gpu(s, s.temporal.motion.srv_index));
+    const float mapping[]{active_crop[0], active_crop[1], active_crop[2], active_crop[3],
+                          input_width / (s.target_width * std::max(0.001f, active_crop[2])),
+                          input_height / (s.target_height * std::max(0.001f, active_crop[3]))};
+    s.list->SetGraphicsRoot32BitConstants(3u, 6u, mapping, 0u);
+    s.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    const auto start_render = [&](CloudRenderTarget &image) {
+        transition(s.list.Get(), image.image.Get(), image.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        image.state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        return rtv_cpu(s, image.rtv_index);
+    };
+    const D3D12_CPU_DESCRIPTOR_HANDLE inputs[]{start_render(fg.motion), start_render(fg.depth)};
+    s.list->OMSetRenderTargets(2u, inputs, FALSE, nullptr);
+    set_present_viewport(s, {0, 0, static_cast<int>(input_width), static_cast<int>(input_height)});
+    s.list->SetPipelineState(fg.inputs_pipeline.Get());
+    s.list->DrawInstanced(3u, 1u, 0u, 0u);
+
+    if (fg.scene_upscaled)
+        transition(s.list.Get(), s.temporal.upscale_output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    if (!fg.scene_upscaled) {
+        const float color_mapping[]{crop[0], crop[1], crop[2], crop[3], mapping[4], mapping[5]};
+        s.list->SetGraphicsRoot32BitConstants(3u, 6u, color_mapping, 0u);
+    }
+    const auto color = start_render(fg.color);
+    s.list->OMSetRenderTargets(1u, &color, FALSE, nullptr);
+    constexpr float black[]{0.0f, 0.0f, 0.0f, 1.0f};
+    s.list->ClearRenderTargetView(color, black, 0u, nullptr);
+    set_present_viewport(s, region);
+    s.list->SetPipelineState(fg.color_pipeline.Get());
+    s.list->DrawInstanced(3u, 1u, 0u, 0u);
+    s.list->OMSetRenderTargets(0u, nullptr, FALSE, nullptr);
+    if (fg.scene_upscaled)
+        transition(s.list.Get(), s.temporal.upscale_output.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    for (auto *image : {&fg.motion, &fg.depth, &fg.color}) {
+        transition(s.list.Get(), image->image.Get(), image->state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        image->state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    }
+    fg.region = region;
+    // Convert GE clip coordinates to the visible D3D clip space for XeSS-FG.
+    constexpr std::array<float, 12> identity{1,0,0, 0,1,0, 0,0,1, 0,0,0};
+    const auto projection = ge_temporal_world_to_clip(identity, fg.camera.projection, fg.camera.viewport,
+        fg.camera.depth_viewport, s.temporal.logical_width, s.temporal.logical_height);
+    const GeTemporalMatrix viewport{1.0f / crop[2],0,0,0, 0,-1.0f / crop[3],0,0,
+        0,0,1,0, (1.0f - 2.0f * crop[0]) / crop[2] - 1.0f,
+        1.0f - (1.0f - 2.0f * crop[1]) / crop[3],0,1};
+    fg.input_projection = ge_temporal_multiply(viewport, projection);
+    fg.input_view = ge_temporal_view_matrix(fg.camera.view);
+    fg.input_jitter = {
+        std::clamp(fg.world_jitter[0] * mapping[4], -0.5f, 0.5f),
+        std::clamp(fg.world_jitter[1] * mapping[5], -0.5f, 0.5f)
+    };
+    fg.input_world = fg.world_epoch;
+    fg.reset_inputs = fg.reset_world;
+    fg.composite_ready = true;
+    return true;
+}
+
+bool tag_xefg_present(Dx12GeState &s) {
+    auto &fg = s.xefg;
+    if (!fg.proxy_active || !fg.composite_ready || !s.swapchain) return false;
+    Dx12XeFgFrame frame{fg.color.image.Get(), fg.depth.image.Get(), fg.motion.image.Get(),
+        s.backbuffers[s.swapchain->GetCurrentBackBufferIndex()].Get(),
+        static_cast<unsigned>(fg.region.x), static_cast<unsigned>(fg.region.y),
+        static_cast<unsigned>(fg.region.width), static_cast<unsigned>(fg.region.height)};
+    // A column-vector GE matrix has the same memory layout as the equivalent
+    // row-vector DirectX matrix stored in row-major order.
+    std::copy(fg.input_view.begin(), fg.input_view.end(), frame.view);
+    std::copy(fg.input_projection.begin(), fg.input_projection.end(), frame.projection);
+    frame.jitter_x = fg.input_jitter[0];
+    frame.jitter_y = fg.input_jitter[1];
+    if (fg.last_present != std::chrono::steady_clock::time_point{})
+        frame.render_time_ms =
+            std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - fg.last_present).count();
+    frame.reset = fg.reset_inputs || fg.last_tagged_world == 0 || fg.input_world - fg.last_tagged_world > 2u;
+    if (!fg.tag(fg.context, s.list.Get(), &frame)) return false;
+    fg.last_tagged_world = fg.input_world;
+    return true;
+}
+
 bool record_direct_present(Dx12GeState &s, Dx12FramebufferTarget &source,
                            std::string &error) noexcept {
     if (!ensure_swapchain(s, error)) return false;
+    PresentationRectangle rect = calculate_presentation_rectangle(
+        s.swap_width, s.swap_height, source.width, source.height,
+        vcs_configuration().display.aspect_mode, vcs_configuration().display.integer_scale);
+    rect.width = std::max(1, rect.width);
+    rect.height = std::max(1, rect.height);
+    const bool upscale = !s.fsr_target_failed && s.fsr_easu_pipeline && s.fsr_rcas_pipeline &&
+        static_cast<UINT>(rect.width) >= source.width &&
+        static_cast<UINT>(rect.height) >= source.height &&
+        (static_cast<UINT>(rect.width) > source.width ||
+         static_cast<UINT>(rect.height) > source.height);
+    const bool fsr_ready = upscale && ensure_fsr_easu_target(s, rect.width, rect.height, error);
+    if (upscale && !fsr_ready) {
+        runtime_log_error("dx12 FSR 1", error);
+        error.clear();
+        s.fsr_target_failed = true;
+    }
+    const bool dlss_fg_render = s.dlss_fg.requested && s.dlss_fg.context &&
+        ensure_dlss_fg_targets(s, error);
     const UINT index = s.swapchain->GetCurrentBackBufferIndex();
-    ID3D12Resource *backbuffer = s.backbuffers[index].Get();
+    ID3D12Resource *backbuffer = dlss_fg_render ? s.dlss_fg.real_backbuffer.Get()
+                                                : s.backbuffers[index].Get();
     resolve_target_for_sampling(s, source, false);
-    transition(s.list.Get(), backbuffer, D3D12_RESOURCE_STATE_PRESENT,
+    transition(s.list.Get(), backbuffer,
+               dlss_fg_render ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PRESENT,
                D3D12_RESOURCE_STATE_RENDER_TARGET);
-    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = swap_rtv(s, index);
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = dlss_fg_render ? rtv_cpu(s, s.dlss_fg.real_rtv_index)
+                                                           : swap_rtv(s, index);
     s.list->OMSetRenderTargets(1u, &rtv, FALSE, nullptr);
     constexpr float black[4]{0.0f, 0.0f, 0.0f, 1.0f};
     s.list->ClearRenderTargetView(rtv, black, 0u, nullptr);
-    const PresentationRectangle rect = calculate_presentation_rectangle(
-        s.swap_width, s.swap_height, s.target_width, s.target_height,
-        vcs_configuration().display.aspect_mode, vcs_configuration().display.integer_scale);
-    D3D12_VIEWPORT viewport{static_cast<float>(rect.x), static_cast<float>(rect.y),
-                            static_cast<float>(std::max(1, rect.width)),
-                            static_cast<float>(std::max(1, rect.height)), 0.0f, 1.0f};
-    D3D12_RECT scissor{rect.x, rect.y, rect.x + std::max(1, rect.width),
-                       rect.y + std::max(1, rect.height)};
-    s.list->RSSetViewports(1u, &viewport);
-    s.list->RSSetScissorRects(1u, &scissor);
-    s.list->SetPipelineState(s.present_pipeline.Get());
     s.list->SetGraphicsRootSignature(s.root_signature.Get());
     ID3D12DescriptorHeap *heaps[]{s.srv_heap.Get(), s.sampler_heap.Get()};
     s.list->SetDescriptorHeaps(2u, heaps);
     s.list->SetGraphicsRootDescriptorTable(0u, srv_gpu(s, source.srv_index));
-    s.list->SetGraphicsRootDescriptorTable(1u, sampler_gpu(s, present_sampler(s)));
-    // Clouds are rendered into the selected 3D world target before VCS samples
-    // it for composition. Applying them here would mix world-camera rays with
-    // final-display pixels and make the layer follow the screen.
-    struct LegacyCloudPresentConstants { std::array<std::uint32_t, 16> zero{}; } clouds{};
-    std::array<std::uint32_t, 21> present_constants{};
-    std::memcpy(present_constants.data() + 5u, &clouds, sizeof(clouds));
-    s.list->SetGraphicsRoot32BitConstants(
-        3u, static_cast<UINT>(present_constants.size()), present_constants.data(), 0u);
+    const bool fxaa = vcs_configuration().rendering.smaa && !s.xefg.proxy_active &&
+        !s.temporal.reconstructing();
+    s.list->SetGraphicsRootDescriptorTable(
+        1u, sampler_gpu(s, fsr_ready || fxaa ? cloud_linear_sampler(s) : present_sampler(s)));
     s.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    if (fsr_ready) {
+        auto &target = s.fsr_easu_target;
+        const auto fsr_rtv = rtv_cpu(s, target.rtv_index);
+        const UINT dimensions[]{target.width, target.height};
+        transition(s.list.Get(), target.image.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                   D3D12_RESOURCE_STATE_RENDER_TARGET);
+        s.list->OMSetRenderTargets(1u, &fsr_rtv, FALSE, nullptr);
+        set_present_viewport(s, {0, 0, rect.width, rect.height});
+        s.list->SetPipelineState(s.fsr_easu_pipeline.Get());
+        s.list->SetGraphicsRoot32BitConstants(3u, 2u, dimensions, 0u);
+        s.list->DrawInstanced(3u, 1u, 0u, 0u);
+        transition(s.list.Get(), target.image.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        s.list->OMSetRenderTargets(1u, &rtv, FALSE, nullptr);
+        s.list->SetGraphicsRootDescriptorTable(0u, srv_gpu(s, target.srv_index));
+        s.list->SetPipelineState(s.fsr_rcas_pipeline.Get());
+    } else {
+        s.list->SetPipelineState(s.present_pipeline.Get());
+        s.list->SetGraphicsRoot32BitConstant(3u, fxaa ? 1u : 0u, 0u);
+    }
+    set_present_viewport(s, rect);
     s.list->DrawInstanced(3u, 1u, 0u, 0u);
     transition(s.list.Get(), backbuffer, D3D12_RESOURCE_STATE_RENDER_TARGET,
-               D3D12_RESOURCE_STATE_PRESENT);
+               dlss_fg_render ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_PRESENT);
     // Keep persistent framebuffer targets shader-readable between display
     // intervals. The next render pass transitions only the target it writes.
     return true;
@@ -2424,11 +4046,156 @@ void clear_texture_lookup_cache(Dx12GeState &s) noexcept {
     s.last_texture_lookup_key = 0u;
 }
 
+void unlink_replacement(Dx12GeState &s, std::uint64_t id, std::uint64_t key) {
+    if (id == 0u) return;
+    const auto entry = s.replacement_keys.find(id);
+    if (entry != s.replacement_keys.end() && entry->second == key)
+        s.replacement_keys.erase(entry);
+}
+
+D3D12_RESOURCE_DESC texture_desc(UINT width, UINT height, UINT levels) {
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = static_cast<UINT16>(levels);
+    desc.Format = kColorFormat;
+    desc.SampleDesc.Count = 1u;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    return desc;
+}
+
+bool create_placed_texture(Dx12GeState &s, D3D12_RESOURCE_DESC desc, Dx12Texture &texture,
+                           std::size_t page_limit = kMaxTextureHeapPages) {
+    if (!s.texture_heap_pool_enabled || s.texture_heap_reuse_blocked) return false;
+    // Only small top mips qualify for 4 KiB placement. Use standard alignment
+    // for HD chains and let the driver size the entire resource before packing.
+    desc.Alignment = desc.Width <= 128u && desc.Height <= 128u
+        ? D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    const auto allocation = s.device->GetResourceAllocationInfo(0u, 1u, &desc);
+    if (allocation.SizeInBytes == 0u || allocation.SizeInBytes > kTextureHeapPageSize / 2u ||
+        allocation.Alignment != desc.Alignment) return false;
+
+    const auto offset_for = [&](UINT64 cursor) {
+        return ((cursor + allocation.Alignment - 1u) / allocation.Alignment) * allocation.Alignment;
+    };
+    const std::shared_ptr<Dx12TextureHeapPage> *selected = nullptr;
+    UINT64 offset = 0u;
+    for (const auto &page : s.texture_heap_pages) {
+        // Cache entries and in-flight frame slots own every used range.
+        if (page.use_count() == 1 && page->cursor != 0u) {
+            page->cursor = 0u;
+            ++s.texture_heap_resets;
+        }
+        const auto candidate = offset_for(page->cursor);
+        if (candidate <= kTextureHeapPageSize - allocation.SizeInBytes) {
+            selected = &page;
+            offset = candidate;
+            break;
+        }
+    }
+    const bool needs_page = selected == nullptr;
+    if (needs_page) {
+        const auto budget = static_cast<UINT64>(vcs_configuration().rendering.texture_cache_mb) * 1024ull * 1024ull;
+        // Pages now also serve HD textures. Grow lazily, leaving room for
+        // oversized committed images and the other processes on this GPU.
+        if (s.texture_heap_pages.size() >= std::min(page_limit, s.texture_heap_page_limit) ||
+            (s.texture_heap_pages.size() + 1u) * kTextureHeapPageSize > budget * 3u / 4u) return false;
+        DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+        if (query_local_video_memory(s, memory) &&
+            memory.CurrentUsage + kHdVramHeadroom + kTextureHeapPageSize > memory.Budget) return false;
+        D3D12_HEAP_DESC heap{};
+        heap.SizeInBytes = kTextureHeapPageSize;
+        heap.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heap.Properties.CreationNodeMask = 1u;
+        heap.Properties.VisibleNodeMask = 1u;
+        heap.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        heap.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        try {
+            auto page = std::make_shared<Dx12TextureHeapPage>();
+            if (FAILED(s.device->CreateHeap(&heap, IID_PPV_ARGS(&page->heap)))) return false;
+            s.texture_heap_pages.push_back(std::move(page));
+        } catch (const std::bad_alloc &) {
+            return false;
+        }
+        selected = &s.texture_heap_pages.back();
+    }
+    const auto &page = *selected;
+    if (FAILED(s.device->CreatePlacedResource(page->heap.Get(), offset, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture.image)))) {
+        if (needs_page) s.texture_heap_pages.pop_back();
+        return false;
+    }
+    texture.heap_page = page;
+    page->cursor = offset + allocation.SizeInBytes;
+    ++s.placed_texture_creates;
+    return true;
+}
+
+void warm_texture_reserve(Dx12GeState &s) {
+    const auto &config = vcs_configuration().rendering;
+    const auto *setting = std::getenv("PSPRECOMP_DX12_TEXTURE_RESERVE");
+    if (!s.texture_heap_pool_enabled || !config.performance_tuning ||
+        (setting && std::strcmp(setting, "0") == 0)) return;
+    DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+    if (!query_local_video_memory(s, memory) || memory.CurrentUsage >= memory.Budget) return;
+    const auto available_mb = (memory.Budget - memory.CurrentUsage) / (1024u * 1024u);
+    const auto pages = dx12_reserve_pages(config.texture_cache_mb, config.texture_cache_entries,
+                                           s.texture_heap_page_limit, available_mb);
+    if (!pages) return;
+
+    // Keep the small shapes on tighter budgets. No committed fallback here.
+    const auto start = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < dx12_reserve_shapes.size(); ++i) {
+        const auto shape = dx12_reserve_shapes[i];
+        if (shape.side >= 512u && pages < 32u) continue;
+        const auto count = pages == dx12_city_reserve_pages ? shape.city_count : shape.count;
+        auto &bucket = s.texture_reserve[i];
+        try { bucket.reserve(count); }
+        catch (const std::bad_alloc &) { break; }
+        const auto desc = texture_desc(shape.side, shape.side, shape.levels);
+        while (bucket.size() < count) {
+            Dx12Texture empty{};
+            if (!create_placed_texture(s, desc, empty, pages)) break;
+            bucket.push_back({std::move(empty.heap_page), std::move(empty.image)});
+        }
+    }
+    if (Dx12PerfScope::timing_enabled()) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        write_frame_diagnostic("[dx12-texture-reserve] images=%llu pages=%zu time_us=%lld\n",
+            static_cast<unsigned long long>(s.placed_texture_creates), s.texture_heap_pages.size(),
+            static_cast<long long>(us));
+    }
+}
+
+bool take_reserved_texture(Dx12GeState &s, Dx12Texture &texture) {
+    const auto i = dx12_reserve_index(texture.width, texture.height, texture.mip_levels);
+    if (i == s.texture_reserve.size() || s.texture_heap_reuse_blocked) return false;
+    auto &bucket = s.texture_reserve[i];
+    if (bucket.empty()) return false;
+    // No previous submissions reference this resource. Its first upload,
+    // descriptor lifetime and eventual retirement follow the normal path.
+    texture.image = std::move(bucket.back().resource);
+    texture.heap_page = std::move(bucket.back().heap_page);
+    bucket.pop_back();
+    ++s.texture_reserve_hits;
+    return true;
+}
+
 bool prepare_texture_upload(Dx12GeState &s, const GeGpuDrawDescriptor &draw,
                             std::uint32_t base_width, std::uint32_t base_height,
-                            std::uint32_t mip_levels, std::vector<std::byte> packed) noexcept {
+                            std::uint32_t mip_levels, std::vector<std::byte> owned,
+                            TextureReplacement replacement = {}) noexcept {
+    const auto packed = replacement ? replacement.pixels : std::span<const std::byte>(owned);
+    const auto largest_dimension = std::max(base_width, base_height);
+    // The GE exposes eight PSP levels. A replacement PNG can generate a
+    // longer chain because its dimensions are those of the native GPU image.
     if (!s.enabled || !draw.texture_enabled || base_width == 0u || base_height == 0u ||
-        mip_levels == 0u || mip_levels > 8u) return false;
+        largest_dimension > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        mip_levels == 0u || mip_levels > D3D12_REQ_MIP_LEVELS ||
+        mip_levels > std::bit_width(largest_dimension)) return false;
     std::size_t expected = 0u;
     std::uint32_t w = base_width, h = base_height;
     for (std::uint32_t level = 0u; level < mip_levels; ++level) {
@@ -2440,32 +4207,43 @@ bool prepare_texture_upload(Dx12GeState &s, const GeGpuDrawDescriptor &draw,
     }
     if (packed.size() != expected) return false;
     const std::uint64_t key = texture_key(draw);
-    const std::uint64_t checksum = fnv1a64(packed);
-    if (auto found = s.textures.find(key); found != s.textures.end()) {
-        found->second.signature_epoch = s.frame_epoch;
-        if (found->second.checksum == checksum) {
-            found->second.descriptor = draw;
+    // Hash every mip, including alpha. A streaming burst may submit dozens
+    // of chains in one frame, so avoid a serial multiply per byte.
+    const std::uint64_t checksum = XXH3_64bits(packed.data(), packed.size());
+    const auto found = s.textures.find(key);
+    if (found != s.textures.end()) {
+        auto &texture = found->second;
+        if (texture.checksum == checksum && texture.width == base_width &&
+            texture.height == base_height && texture.mip_levels == mip_levels) {
+            unlink_replacement(s, texture.descriptor.texture_replacement_id, key);
+            texture.descriptor = draw;
+            texture.signature_epoch = texture.last_used_epoch = s.frame_epoch;
+            texture.pending_replacement = texture.replacement_retry_epoch = 0u;
+            if (draw.texture_replacement_id)
+                s.replacement_keys[draw.texture_replacement_id] = key;
             ++s.report.texture_cache_hits;
             return true;
         }
-        // Do not overwrite a descriptor/resource that an in-flight frame can still reference.
-        // Keep one ComPtr in *every* frame slot. Each slot drops its reference only
-        // after its own fence completes, so replacing a palette/streamed texture can
-        // never free the old D3D12 resource while either of the two submitted frames
-        // is still sampling it.
-        for (Dx12FrameResources &retire : s.frames)
-            retire.transient_resources.push_back(found->second.image);
-        retire_texture_srv(s, found->second.srv_index);
-        s.texture_cache_bytes -= std::min<std::uint64_t>(s.texture_cache_bytes, found->second.rgba8.size());
-        clear_texture_lookup_cache(s);
-        s.textures.erase(found);
     }
+    const auto retire = [&](auto cached) {
+        // In-flight frames can still reference the old texture and descriptor.
+        for (auto &frame : s.frames)
+            frame.transient_resources.push_back({cached->second.heap_page, cached->second.image});
+        retire_texture_srv(s, cached->second.srv_index);
+        s.texture_cache_bytes -= cached->second.byte_size;
+        clear_texture_lookup_cache(s);
+        unlink_replacement(s, cached->second.descriptor.texture_replacement_id, cached->first);
+        s.textures.erase(cached);
+    };
     const std::uint32_t entry_limit = vcs_configuration().rendering.texture_cache_entries;
     const std::uint64_t byte_limit = static_cast<std::uint64_t>(vcs_configuration().rendering.texture_cache_mb) * 1024ull * 1024ull;
-    while (s.textures.size() >= entry_limit || s.texture_cache_bytes + packed.size() > byte_limit) {
+    const bool replacing = found != s.textures.end();
+    const auto old_bytes = replacing ? found->second.byte_size : 0u;
+    while (s.textures.size() - static_cast<std::size_t>(replacing) >= entry_limit ||
+           s.texture_cache_bytes - old_bytes + packed.size() > byte_limit) {
         auto victim = s.textures.end();
         for (auto it = s.textures.begin(); it != s.textures.end(); ++it) {
-            if (it->second.last_used_epoch == s.frame_epoch) continue;
+            if (it == found || it->second.last_used_epoch == s.frame_epoch) continue;
             if (victim == s.textures.end() ||
                 it->second.last_used_epoch < victim->second.last_used_epoch)
                 victim = it;
@@ -2474,25 +4252,11 @@ bool prepare_texture_upload(Dx12GeState &s, const GeGpuDrawDescriptor &draw,
             ++s.report.rejected_texture_decodes;
             return false;
         }
-        for (Dx12FrameResources &retire : s.frames)
-            retire.transient_resources.push_back(victim->second.image);
-        retire_texture_srv(s, victim->second.srv_index);
-        s.texture_cache_bytes -= std::min<std::uint64_t>(
-            s.texture_cache_bytes, victim->second.rgba8.size());
-        clear_texture_lookup_cache(s);
-        s.textures.erase(victim);
+        retire(victim);
         ++s.report.evicted_textures;
     }
 
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    desc.Width = base_width;
-    desc.Height = base_height;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = static_cast<UINT16>(mip_levels);
-    desc.Format = kColorFormat;
-    desc.SampleDesc.Count = 1u;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    const auto desc = texture_desc(base_width, base_height, mip_levels);
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     Dx12Texture texture{};
@@ -2503,14 +4267,21 @@ bool prepare_texture_upload(Dx12GeState &s, const GeGpuDrawDescriptor &draw,
     texture.checksum = checksum;
     texture.signature_epoch = s.frame_epoch;
     texture.last_used_epoch = s.frame_epoch;
-    texture.rgba8 = std::move(packed);
-    HRESULT hr = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                    IID_PPV_ARGS(&texture.image));
+    texture.byte_size = expected;
+    texture.rgba8 = std::move(owned);
+    texture.replacement = std::move(replacement);
+    HRESULT hr = S_OK;
+    {
+        Dx12PerfScope timing(s.report.perf_texture_resource_calls, s.report.perf_texture_resource_ns);
+        if (!take_reserved_texture(s, texture) && !create_placed_texture(s, desc, texture))
+            hr = s.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                   IID_PPV_ARGS(&texture.image));
+    }
     if (FAILED(hr)) { runtime_log_error("dx12 texture create", hr_text(hr, "CreateCommittedResource(texture)")); return false; }
 
     // Stage 45.2 defers the CPU copy until the frame slot is fence-safe.
-    // `rgba8` already owns the decoded mip chain, so allocating/mapping a D3D12
+    // The texture owns or pins the mip chain, so allocating/mapping a D3D12
     // upload resource here is pure churn. record_pending_texture_uploads() copies
     // it into the persistent mapped arena of the frame being submitted.
     texture.srv_index = allocate_texture_srv(s);
@@ -2526,12 +4297,26 @@ bool prepare_texture_upload(Dx12GeState &s, const GeGpuDrawDescriptor &draw,
     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     srv.Texture2D.MipLevels = mip_levels;
     s.device->CreateShaderResourceView(texture.image.Get(), &srv, srv_cpu(s, texture.srv_index));
-    s.last_texture_rgba.assign(texture.rgba8.begin(), texture.rgba8.begin() + static_cast<std::size_t>(base_width) * base_height * 4u);
+    static const bool capture_last_texture = std::getenv("PSPRECOMP_CAPTURE_LAST_TEXTURE") != nullptr;
+    if (capture_last_texture) {
+        const auto base_bytes = static_cast<std::size_t>(base_width) * base_height * 4u;
+        const auto base = texture.pixels().first(base_bytes);
+        s.last_texture_rgba.assign(base.begin(), base.end());
+    }
     const std::uint32_t srv_index = texture.srv_index;
-    s.texture_cache_bytes += texture.rgba8.size();
+    // Keep the PSP image until the HD resource and its descriptor are usable.
+    if (replacing) retire(found);
+    s.texture_cache_bytes += texture.byte_size;
     s.pending_texture_keys.push_back(key);
     s.textures.emplace(key, std::move(texture));
+    if (draw.texture_replacement_id)
+        s.replacement_keys[draw.texture_replacement_id] = key;
     ++s.report.decoded_texture_uploads;
+    static const bool census = std::getenv("PSPRECOMP_DX12_TEXTURE_CENSUS") != nullptr;
+    if (census) write_frame_diagnostic(
+        "[texture-shape] epoch=%llu width=%u height=%u levels=%u replacement=%u\n",
+        static_cast<unsigned long long>(s.frame_epoch), base_width, base_height, mip_levels,
+        draw.texture_replacement_id ? 1u : 0u);
     s.report.decoded_texture_bytes += expected;
     s.report.texture_images_created = s.textures.size();
     s.report.texture_image_uploads = s.report.decoded_texture_uploads;
@@ -2570,12 +4355,12 @@ void record_pending_texture_uploads(Dx12GeState &s, Dx12FrameResources &frame) n
         auto found = s.textures.find(key);
         if (found == s.textures.end()) continue;
         Dx12Texture &texture = found->second;
-        if (!texture.image || texture.rgba8.empty()) continue;
+        if (!texture.image || texture.pixels().empty() || texture.upload_recorded) continue;
 
         const D3D12_RESOURCE_DESC desc = texture.image->GetDesc();
-        std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 8> footprints{};
-        std::array<UINT, 8> rows{};
-        std::array<UINT64, 8> row_sizes{};
+        std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_REQ_MIP_LEVELS> footprints{};
+        std::array<UINT, D3D12_REQ_MIP_LEVELS> rows{};
+        std::array<UINT64, D3D12_REQ_MIP_LEVELS> row_sizes{};
         UINT64 upload_bytes = 0u;
         s.device->GetCopyableFootprints(&desc, 0u, texture.mip_levels, 0u,
                                          footprints.data(), rows.data(), row_sizes.data(),
@@ -2645,7 +4430,7 @@ void record_pending_texture_uploads(Dx12GeState &s, Dx12FrameResources &frame) n
             for (std::uint32_t y = 0u; y < h; ++y) {
                 std::memcpy(mapped_base + footprints[level].Offset +
                                 static_cast<std::size_t>(y) * footprints[level].Footprint.RowPitch,
-                            texture.rgba8.data() + source_offset +
+                            texture.pixels().data() + source_offset +
                                 static_cast<std::size_t>(y) * row_bytes,
                             row_bytes);
             }
@@ -2656,9 +4441,15 @@ void record_pending_texture_uploads(Dx12GeState &s, Dx12FrameResources &frame) n
 
         if (fallback_upload) {
             fallback_upload->Unmap(0u, nullptr);
-            frame.transient_resources.push_back(fallback_upload);
+            frame.transient_resources.push_back({{}, fallback_upload});
         }
 
+        if (texture.heap_page) {
+            D3D12_RESOURCE_BARRIER activate{};
+            activate.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            activate.Aliasing.pResourceAfter = texture.image.Get();
+            s.list->ResourceBarrier(1u, &activate);
+        }
         for (std::uint32_t level = 0u; level < texture.mip_levels; ++level) {
             D3D12_TEXTURE_COPY_LOCATION dst{};
             dst.pResource = texture.image.Get();
@@ -2672,9 +4463,23 @@ void record_pending_texture_uploads(Dx12GeState &s, Dx12FrameResources &frame) n
         }
         transition(s.list.Get(), texture.image.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        texture.pending_upload.Reset();
+        texture.upload_recorded = true;
     }
-    s.pending_texture_keys.clear();
+}
+
+void finish_texture_uploads(Dx12GeState &s, bool submitted) noexcept {
+    std::erase_if(s.pending_texture_keys, [&](std::uint64_t key) {
+        const auto found = s.textures.find(key);
+        if (found == s.textures.end()) return true;
+        auto &texture = found->second;
+        if (std::exchange(texture.upload_recorded, false) && submitted) {
+            // The frame-owned staging resource keeps the bytes alive until its fence.
+            texture.pending_upload.Reset();
+            std::vector<std::byte>().swap(texture.rgba8);
+            texture.replacement = {};
+        }
+        return texture.pixels().empty();
+    });
 }
 
 GeGpuVertex screen_to_d3d(GeGpuVertex source) noexcept {
@@ -2697,7 +4502,8 @@ float dot4(const std::array<float, 16> &m, std::size_t row,
 
 Dx12TransformConstants make_transform_constants(const Dx12Batch &batch,
                                                  std::uint32_t logical_width,
-                                                 std::uint32_t logical_height) noexcept {
+                                                 std::uint32_t logical_height,
+                                                 const std::array<float, 2> &jitter_ndc) noexcept {
     Dx12TransformConstants constants{};
     logical_width = std::max<std::uint32_t>(1u, logical_width);
     logical_height = std::max<std::uint32_t>(1u, logical_height);
@@ -2707,6 +4513,8 @@ Dx12TransformConstants make_transform_constants(const Dx12Batch &batch,
         constants.uv = {2.0f / static_cast<float>(logical_width),
                         2.0f / static_cast<float>(logical_height),
                         1.0f / 65535.0f, 0.0f};
+        constants.row0[0] = jitter_ndc[0];
+        constants.row0[1] = jitter_ndc[1];
         constants.control = {2u, 0u, 0u, 0u};
         return constants;
     }
@@ -2736,8 +4544,8 @@ Dx12TransformConstants make_transform_constants(const Dx12Batch &batch,
     constexpr float inv_depth = 1.0f / 65535.0f;
     const float z_a = hw.viewport_scale_z * inv_depth;
     const float z_b = hw.viewport_center_z * inv_depth;
-    constants.row0 = add_scaled(clip_x, x_a, clip_w, x_b);
-    constants.row1 = add_scaled(clip_y, -y_a, clip_w, -y_b);
+    constants.row0 = add_scaled(clip_x, x_a, clip_w, x_b + jitter_ndc[0]);
+    constants.row1 = add_scaled(clip_y, -y_a, clip_w, -y_b - jitter_ndc[1]);
     constants.row2 = add_scaled(clip_z, z_a, clip_w, z_b);
     constants.row3 = clip_w;
     constants.view_z = hw.model_to_view_z;
@@ -2782,19 +4590,72 @@ GeGpuVertex model_to_d3d(GeGpuVertex source, const GeGpuHardwareTransform &t) no
 }
 
 void clear_accumulation(Dx12GeState &s) noexcept {
+    s.hd_upload_bytes = 0u;
+    s.hd_upload_count = 0u;
     s.vertices.clear();
     s.packed_0115_vertices.clear();
+    s.raw_model_vertices.clear();
+    s.raw_model_states.clear();
+    s.raw_model_draw_count = 0u;
     s.indices.clear();
     s.batches.clear();
     s.cloud_cameras.clear();
 }
 
 bool create_backend(Dx12GeState &s, std::string &error) noexcept {
-    const InternalResolutionDimensions dims = resolve_internal_resolution(vcs_configuration().rendering);
-    s.target_width = std::max<std::uint32_t>(1u, dims.width);
-    s.target_height = std::max<std::uint32_t>(1u, dims.height);
+    const auto &config = vcs_configuration();
+    s.raw_model_enabled = raw_model_requested();
+    const char *temporal_probe = std::getenv("PSPRECOMP_DX12_TEMPORAL_PROBE");
+    const char *dlss_probe = std::getenv("PSPRECOMP_DX12_DLSS_PROBE");
+    const bool probe_dlss = dlss_probe && *dlss_probe == '1';
+    s.temporal.diagnostic = probe_dlss || (temporal_probe && *temporal_probe == '1');
+    HRESULT hr = CreateDXGIFactory2(0u, IID_PPV_ARGS(&s.factory));
+    if (FAILED(hr)) { error = hr_text(hr, "CreateDXGIFactory2(DX12 GE)"); return false; }
+    if (!select_adapter(s, error)) return false;
+    hr = D3D12CreateDevice(s.adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s.device));
+    if (FAILED(hr)) { error = hr_text(hr, "D3D12CreateDevice(DX12 GE)"); return false; }
+
+    auto &temporal = s.temporal;
+    s.report.dlss_available = load_dx12_dlss(s);
+    if (s.report.dlss_available) temporal.dlss_quality = config.rendering.dlss;
+    s.report.fsr_temporal_available = temporal.fsr.load(s.device.Get());
+    if (temporal.dlss_quality == DlssQuality::Off && s.report.fsr_temporal_available)
+        temporal.fsr_quality = config.rendering.fsr_temporal;
+    if (temporal.fsr_quality == Fsr1Quality::Off &&
+        (probe_dlss || temporal.dlss_quality != DlssQuality::Off) && !initialize_dx12_dlss(s, error)) {
+        runtime_log_error("dx12 DLSS", error);
+        error.clear();
+        temporal.dlss_quality = DlssQuality::Off;
+        s.report.dlss_available = false;
+    }
+    s.xefg.available = load_dx12_xefg(s);
+    s.report.frame_generation_available = s.dlss_fg.supported || s.xefg.available;
+    const bool fg_wanted = s.report.frame_generation_available && config.rendering.frame_generation &&
+        config.rendering.fsr1 == Fsr1Quality::Off;
+    InternalResolutionDimensions internal{}, dims{};
+    compute_dx12_render_dimensions(s, config, internal, dims);
+    if (temporal.fsr_quality != Fsr1Quality::Off) {
+        if (temporal.fsr.initialize(s.device.Get(), s.target_width, s.target_height,
+            temporal.upscale_output_width, temporal.upscale_output_height, error)) {
+            runtime_log_line(std::string("dx12 FSR provider: ") + temporal.fsr.version());
+        } else {
+            runtime_log_error("dx12 FSR temporal", error);
+            error.clear();
+            temporal.fsr_quality = Fsr1Quality::Off;
+            s.report.fsr_temporal_available = false;
+            compute_dx12_render_dimensions(s, config, internal, dims);
+        }
+    }
+    temporal.enabled = temporal.diagnostic || temporal.reconstructing() || fg_wanted;
     const char *readback = std::getenv("PSPRECOMP_DX12_GE_READBACK");
-    s.readback_enabled = readback != nullptr && *readback != '\0' && *readback != '0';
+    s.use_window_copy = config.rendering.dx12_window_copy && !config.rendering.frame_generation &&
+        !config.rendering.smaa && config.rendering.fsr1 == Fsr1Quality::Off;
+    s.readback_enabled = s.use_window_copy || (readback != nullptr && *readback != '\0' && *readback != '0');
+    s.asynchronous_window_copy = s.use_window_copy;
+    if (const char *copy = std::getenv("PSPRECOMP_DX12_ASYNC_WINDOW_COPY"))
+        s.asynchronous_window_copy = s.use_window_copy || std::strcmp(copy, "1") == 0;
+    if (const char *present = std::getenv("PSPRECOMP_DX12_NONBLOCKING_PRESENT"))
+        s.nonblocking_present = std::strcmp(present, "1") == 0;
     if (const char *ring = std::getenv("PSPRECOMP_DX12_TEXTURE_UPLOAD_RING");
         ring != nullptr && *ring != '\0') {
         s.texture_upload_ring_enabled = *ring != '0' &&
@@ -2803,11 +4664,11 @@ bool create_backend(Dx12GeState &s, std::string &error) noexcept {
     } else {
         s.texture_upload_ring_enabled = true;
     }
-    HRESULT hr = CreateDXGIFactory2(0u, IID_PPV_ARGS(&s.factory));
-    if (FAILED(hr)) { error = hr_text(hr, "CreateDXGIFactory2(DX12 GE)"); return false; }
-    if (!select_adapter(s, error)) return false;
-    hr = D3D12CreateDevice(s.adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s.device));
-    if (FAILED(hr)) { error = hr_text(hr, "D3D12CreateDevice(DX12 GE)"); return false; }
+    const char *texture_heap_pool = std::getenv("PSPRECOMP_DX12_TEXTURE_HEAP_POOL");
+    s.texture_heap_pool_enabled = !texture_heap_pool || std::strcmp(texture_heap_pool, "1") == 0;
+    const char *texture_heap_pages = std::getenv("PSPRECOMP_DX12_TEXTURE_HEAP_PAGES");
+    s.texture_heap_page_limit = texture_heap_pages == nullptr ? kMaxTextureHeapPages
+        : (std::strcmp(texture_heap_pages, "48") == 0 ? 48u : 32u);
     select_depth_and_msaa(s);
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
     queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -2873,7 +4734,12 @@ bool create_backend(Dx12GeState &s, std::string &error) noexcept {
     if (!create_root_signature(s, error)) return false;
     if (!create_cloud_root_signature(s, error)) return false;
     if (!create_targets(s, error)) return false;
+    if (!ensure_cloud_targets(s, error)) return false;
     if (!create_present_pipeline(s, error)) return false;
+    if (s.temporal.pipeline && !create_temporal_targets(s, error)) return false;
+    if (temporal.pipeline && (temporal.reconstructing() || (temporal.diagnostic && temporal.dlss_context)) &&
+        !create_upscale_targets(s, error)) return false;
+    if (!configure_frame_generation(s, fg_wanted, error)) return false;
     if (!create_cloud_target_pipeline(s, error)) return false;
     if (!create_cloud_resolve_pipeline(s, error)) return false;
     if (!create_cloud_composite_pipeline(s, error)) return false;
@@ -2893,12 +4759,27 @@ bool create_backend(Dx12GeState &s, std::string &error) noexcept {
     s.pending_texture_keys.reserve(256u);
     s.free_texture_srvs.reserve(1024u);
     s.retired_texture_srvs.reserve(256u);
+    warm_texture_reserve(s);
+    if (Dx12PerfScope::timing_enabled() && !initialize_gpu_execution_timing(s, upload))
+        std::fprintf(stderr, "[gpu-execution] unavailable\n");
     return true;
 }
 
-void destroy_backend(Dx12GeState &s) noexcept {
-    std::string ignored;
-    if (s.queue && s.fence) (void)wait_for_gpu(s, ignored);
+bool destroy_backend(Dx12GeState &s, bool process_exiting = false) noexcept {
+    const bool trace = s.enabled && std::getenv("PSPRECOMP_SHUTDOWN_DIAG");
+    std::string drain_error;
+    const bool drained = !s.queue || !s.fence || wait_for_gpu(s, drain_error);
+    if (!drained) {
+        runtime_log_error("dx12 ge shutdown", drain_error);
+        if (!process_exiting && s.device && SUCCEEDED(s.device->GetDeviceRemovedReason())) {
+            stop_backend_submissions(s);
+            return false;
+        }
+    } else {
+        if (trace) std::fprintf(stderr, "[shutdown] dx12-queue-drained\n");
+        for (UINT slot = 0u; slot < kFrameCount; ++slot)
+            log_completed_gpu_execution(s, s.frames[(s.frame_cursor + slot) % kFrameCount]);
+    }
     for (Dx12FrameResources &frame : s.frames) {
         if (frame.upload_buffer && frame.mapped_upload != nullptr)
             frame.upload_buffer->Unmap(0u, nullptr);
@@ -2912,11 +4793,39 @@ void destroy_backend(Dx12GeState &s) noexcept {
         frame.texture_upload_cursor = 0u;
         frame.allocator.Reset();
         frame.fence_value = 0u;
+        frame.gpu_timestamp_queries.Reset();
+        frame.gpu_timestamp_readback.Reset();
+        frame.gpu_timestamp_pending = false;
     }
+    s.gpu_timestamp_frequency = 0u;
     release_swapchain_buffers(s);
     s.swapchain.Reset();
+    if (trace) std::fprintf(stderr, "[shutdown] dx12-swapchain-released\n");
+    close_xefg_context(s.xefg);
+    if (s.xefg.module) FreeLibrary(s.xefg.module);
+    s.xefg = {};
     s.swap_rtv_heap.Reset();
     s.present_pipeline.Reset();
+    s.fsr_easu_pipeline.Reset();
+    s.fsr_rcas_pipeline.Reset();
+    s.fsr_easu_target = {};
+    // Tear down features and parameters, but let Windows close the NGX core
+    // with the process. Live renderer resets still fully shut down NGX.
+    const bool defer_ngx = process_exiting &&
+        ((s.temporal.dlss_context && s.temporal.dlss_close_process) ||
+         (s.dlss_fg.context && s.dlss_fg.close_process));
+    if (s.dlss_fg.context) {
+        if (defer_ngx && s.dlss_fg.close_process) s.dlss_fg.close_process(s.dlss_fg.context);
+        else if (s.dlss_fg.shutdown) s.dlss_fg.shutdown(s.dlss_fg.context);
+    }
+    s.dlss_fg = {};
+    if (defer_ngx && s.temporal.dlss_context && s.temporal.dlss_close_process)
+        s.temporal.dlss_close_process(s.temporal.dlss_context);
+    else if (s.temporal.dlss_context) s.temporal.dlss_shutdown(s.temporal.dlss_context);
+    if (trace) std::fprintf(stderr, "[shutdown] dx12-dlss-released\n");
+    if (s.temporal.dlss_module && !defer_ngx) FreeLibrary(s.temporal.dlss_module);
+    s.temporal = {};
+    s.fsr_target_failed = false;
     s.cloud_target_pipeline.Reset();
     s.cloud_resolve_pipeline.Reset();
     s.cloud_composite_pipeline.Reset();
@@ -2934,7 +4843,16 @@ void destroy_backend(Dx12GeState &s) noexcept {
     s.present_pixel_shader.Reset();
     s.present_vertex_shader.Reset();
     s.pipelines.clear();
+    clear_texture_lookup_cache(s);
     s.textures.clear();
+    for (auto &bucket : s.texture_reserve) bucket.clear();
+    s.texture_reserve_hits = 0u;
+    s.texture_heap_pages.clear();
+    s.placed_texture_creates = 0u;
+    s.texture_heap_resets = 0u;
+    s.texture_heap_pool_enabled = false;
+    s.texture_heap_reuse_blocked = false;
+    s.replacement_keys.clear();
     s.pending_texture_keys.clear();
     s.free_texture_srvs.clear();
     s.retired_texture_srvs.clear();
@@ -2946,7 +4864,13 @@ void destroy_backend(Dx12GeState &s) noexcept {
     s.vertex_shader.Reset();
     s.root_signature.Reset();
     s.cloud_root_signature.Reset();
+    unmap_published_readback(s);
+    s.published_readback_buffer.Reset();
+    s.published_readback_capacity = 0u;
     s.readback_buffer.Reset();
+    s.readback_capacity = 0u;
+    s.pending_readback_fence = 0u;
+    s.busy_readback_intervals = 0u;
     s.frame_targets.clear();
     s.sampler_heap.Reset();
     s.srv_heap.Reset();
@@ -2965,6 +4889,9 @@ void destroy_backend(Dx12GeState &s) noexcept {
     s.frame_rgba.clear();
     s.last_texture_rgba.clear();
     s.texture_cache_bytes = 0u;
+    s.hd_vram_remaining = UINT64_MAX;
+    s.hd_next_budget_query = 0u;
+    s.async_hd_textures = false;
     s.next_rtv = 0u;
     s.next_dsv = 0u;
     s.next_srv = 1u;
@@ -2983,13 +4910,17 @@ void destroy_backend(Dx12GeState &s) noexcept {
     s.swapchain_tearing = false;
     clear_accumulation(s);
     s.enabled = false;
+    return true;
 }
 
 } // namespace
 
 bool initialize_ge_gpu_backend(std::string &error) {
     Dx12GeState &s = state();
-    destroy_backend(s);
+    if (!destroy_backend(s)) {
+        error = "DX12 queue did not complete before renderer reinitialization";
+        return false;
+    }
     s.report = {};
     s.display_framebuffer = 0u;
     const RenderingConfiguration &rendering = vcs_configuration().rendering;
@@ -3010,7 +4941,7 @@ bool initialize_ge_gpu_backend(std::string &error) {
     if (!create_backend(s, error)) {
         const std::string native_error = error;
         runtime_log_error("dx12 ge initialize", native_error);
-        destroy_backend(s);
+        if (!destroy_backend(s)) return false;
         const char *strict = std::getenv("PSPRECOMP_DX12_GE_STRICT");
         const bool strict_mode = strict != nullptr && *strict != '\0' && *strict != '0';
         s.report.requested = GeGpuBackendKind::DirectX12;
@@ -3021,6 +4952,14 @@ bool initialize_ge_gpu_backend(std::string &error) {
         return !strict_mode;
     }
     s.enabled = true;
+    const char *async_hd = std::getenv("PSPRECOMP_DX12_ASYNC_HD");
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    const auto *preload = std::getenv("PSPRECOMP_DX12_PRELOAD_HD");
+    const bool warm_world = (!preload || std::strcmp(preload, "0") != 0) &&
+        GlobalMemoryStatusEx(&memory) && memory.ullAvailPhys >= (5ull << 30);
+    configure_texture_replacement_async(async_hd == nullptr || std::strcmp(async_hd, "0") != 0, warm_world);
+    s.async_hd_textures = texture_replacement_async();
     s.report.active = GeGpuBackendKind::DirectX12;
     s.report.loader_opened = true;
     s.report.instance_created = true;
@@ -3061,7 +5000,8 @@ bool initialize_ge_gpu_backend(std::string &error) {
     s.report.observed_blend_modes_pipeline_active = true;
     s.report.color_write_mask_pipeline_active = true;
     s.report.fog_shader_active = true;
-    s.report.message = "DirectX 12 native GE path: packed/lit 0x0115 GPU decode + native strips/indexing + hardware culling + batch merge + PSP textures + widescreen HUD + direct swapchain";
+    s.report.message = "DirectX 12 native GE path: packed/lit 0x0115 GPU decode + native strips/indexing + hardware culling + batch merge + PSP textures + widescreen HUD";
+    s.report.message += s.use_window_copy ? " + asynchronous Win32 window copy" : " + direct swapchain";
     runtime_log_line(std::string("dx12 ge initialized adapter=") + s.adapter_name +
                      " target=" + std::to_string(s.target_width) + "x" +
                      std::to_string(s.target_height) +
@@ -3074,10 +5014,11 @@ bool initialize_ge_gpu_backend(std::string &error) {
 void shutdown_ge_gpu_backend() noexcept {
     Dx12GeState &s = state();
     if (s.enabled) runtime_log_line("dx12 ge shutdown");
-    destroy_backend(s);
+    if (!destroy_backend(s)) return;
     s.report = {};
     s.display_framebuffer = 0u;
 }
+void shutdown_ge_gpu_backend_for_exit() noexcept { destroy_backend(state(), true); }
 
 bool ge_gpu_backend_active() noexcept { return state().enabled; }
 bool ge_gpu_backend_transfer_ready() noexcept { return state().enabled; }
@@ -3123,7 +5064,7 @@ void ge_gpu_backend_record_draw(const GeGpuDrawDescriptor &draw) noexcept {
     // be mapped into the correct coordinate space at finish_color_frame().
     if (draw.texture_enabled) {
         const std::uint32_t feedback = draw.texture_address & 0x001FFFF0u;
-        if (Dx12FramebufferTarget *feedback_target = find_framebuffer_target(s, feedback)) {
+        if (Dx12FramebufferTarget *feedback_target = find_feedback_target(s, draw.texture_address)) {
             if (feedback == s.display_framebuffer) {
                 feedback_target->logical_width = kReferenceWidth;
                 feedback_target->logical_height = kReferenceHeight;
@@ -3146,9 +5087,10 @@ void ge_gpu_backend_observe_camera(const std::array<float, 12> &view,
                                    const std::array<float, 6> &viewport,
                                    const std::array<float, 3> &camera_position,
                                    const GeGpuDrawDescriptor &draw,
-                                   std::uint32_t vertex_weight) noexcept {
+                                   std::uint32_t vertex_weight,
+                                   const std::array<float, 2> &depth_viewport) noexcept {
     Dx12GeState &s = state();
-    if (!s.enabled || !vcs_configuration().volumetric_clouds.enabled ||
+    if (!s.enabled || (!s.temporal.enabled && !vcs_configuration().volumetric_clouds.enabled) ||
         vertex_weight == 0u || !draw.depth_test_enabled) return;
     if (!std::all_of(view.begin(), view.end(), [](float value) { return std::isfinite(value); }) ||
         !std::all_of(projection.begin(), projection.end(), [](float value) { return std::isfinite(value); }) ||
@@ -3161,7 +5103,8 @@ void ge_gpu_backend_observe_camera(const std::array<float, 12> &view,
         s.cloud_cameras.begin(), s.cloud_cameras.end(),
         [&](const CloudCameraCandidate &candidate) {
             return candidate.target == target && candidate.view == view &&
-                   candidate.projection == projection && candidate.viewport == viewport;
+                   candidate.projection == projection && candidate.viewport == viewport &&
+                   candidate.depth_viewport == depth_viewport;
         });
     if (found != s.cloud_cameras.end()) {
         found->weight += vertex_weight;
@@ -3175,7 +5118,7 @@ void ge_gpu_backend_observe_camera(const std::array<float, 12> &view,
     const std::uint64_t occluding_weight = (draw.depth_function & 7u) >= 2u
         ? vertex_weight : 0u;
     s.cloud_cameras.push_back({view, projection, viewport, camera_position,
-                               target, vertex_weight, occluding_weight});
+                               target, vertex_weight, occluding_weight, depth_viewport});
 }
 
 bool ge_gpu_backend_stage_vertices(const GeGpuDrawDescriptor &, std::span<const GeGpuVertex> vertices) noexcept {
@@ -3191,8 +5134,7 @@ bool ge_gpu_backend_texture_needed(const GeGpuDrawDescriptor &draw) noexcept {
     Dx12GeState &s = state();
     if (!s.enabled || !draw.texture_enabled || draw.texture_format > 10u ||
         draw.texture_width == 0u || draw.texture_height == 0u) return false;
-    const std::uint32_t feedback_address = draw.texture_address & 0x001FFFF0u;
-    if (find_framebuffer_target(s, feedback_address) != nullptr) {
+    if (find_feedback_target(s, draw.texture_address) != nullptr) {
         ++s.report.texture_cache_hits;
         return false; // native GPU->GPU framebuffer feedback: no CPU decode
     }
@@ -3205,6 +5147,13 @@ bool ge_gpu_backend_texture_needed(const GeGpuDrawDescriptor &draw) noexcept {
     if (draw.texture_content_signature != 0u &&
         found->descriptor.texture_content_signature != draw.texture_content_signature)
         return true;
+    if (found->replacement_retry_epoch != 0u && found->replacement_retry_epoch <= s.frame_epoch &&
+        s.hd_upload_count < kHdImagesPerFrame && s.hd_upload_bytes < kHdUploadPerFrame &&
+        (s.hd_upload_count == 0u ||
+         std::chrono::steady_clock::now() - s.hd_first_promotion < kHdPromotionWindow)) {
+        found->replacement_retry_epoch = 0;
+        return true;
+    }
     ++s.report.texture_cache_hits;
     return false;
 }
@@ -3226,16 +5175,16 @@ bool ge_gpu_backend_texture_signature_needed(const GeGpuDrawDescriptor &draw) no
     Dx12GeState &s = state();
     if (!s.enabled || !draw.texture_enabled || draw.texture_width == 0u || draw.texture_height == 0u)
         return false;
-    if (find_framebuffer_target(s, draw.texture_address) != nullptr)
+    if (find_feedback_target(s, draw.texture_address) != nullptr)
         return false; // framebuffer target already has authoritative content on the GPU
     Dx12Texture *found = find_cached_texture(s, texture_key(draw));
     return found == nullptr || found->signature_epoch != s.frame_epoch;
 }
 
 bool ge_gpu_backend_is_framebuffer_feedback_texture(const GeGpuDrawDescriptor &draw) noexcept {
-    const Dx12GeState &s = state();
+    auto &s = state();
     return s.enabled && draw.texture_enabled &&
-           find_framebuffer_target(s, draw.texture_address) != nullptr;
+           find_feedback_target(s, draw.texture_address) != nullptr;
 }
 GeGpuWidescreenHud ge_gpu_backend_widescreen_hud(
     const GeGpuDrawDescriptor &draw) noexcept {
@@ -3272,17 +5221,94 @@ GeGpuWidescreenHud ge_gpu_backend_widescreen_hud(
     return hud;
 }
 void ge_gpu_backend_note_through_extent(const GeGpuDrawDescriptor &, float, float) noexcept {}
-bool ge_gpu_backend_adopt_shared_texture(const GeGpuDrawDescriptor &) noexcept { return false; }
+bool ge_gpu_backend_adopt_shared_texture(const GeGpuDrawDescriptor &draw) noexcept {
+    if (!draw.texture_replacement_id) return false;
+    auto &s = state();
+    const auto entry = s.replacement_keys.find(draw.texture_replacement_id);
+    if (entry == s.replacement_keys.end()) return false;
+    const auto old = s.textures.find(entry->second);
+    if (old == s.textures.end() ||
+        old->second.descriptor.texture_replacement_id != draw.texture_replacement_id)
+        return false;
+
+    const auto key = texture_key(draw);
+    auto *texture = &old->second;
+    if (key != entry->second) {
+        // Batches and pending uploads still resolve this frame's keys at submit.
+        // Older submissions already hold the immutable SRV and sampler on the GPU.
+        if (texture->last_used_epoch == s.frame_epoch || !texture->pixels().empty() ||
+            s.textures.contains(key)) return false;
+        clear_texture_lookup_cache(s);
+        auto node = s.textures.extract(old);
+        node.key() = key;
+        texture = &s.textures.insert(std::move(node)).position->second;
+        entry->second = key;
+        texture->sampler_index = ensure_sampler(s, draw);
+    }
+    texture->descriptor = draw;
+    texture->signature_epoch = texture->last_used_epoch = s.frame_epoch;
+    texture->pending_replacement = texture->replacement_retry_epoch = 0u;
+    ++s.report.shared_texture_images;
+    ++s.report.texture_cache_hits;
+    return true;
+}
+bool ge_gpu_backend_try_texture_replacement(std::size_t bytes) noexcept {
+    auto &s = state();
+    if (!s.async_hd_textures) return true;
+    const auto now = std::chrono::steady_clock::now();
+    if (s.hd_upload_count != 0u && now - s.hd_first_promotion >= kHdPromotionWindow)
+        return false;
+    if (s.frame_epoch >= s.hd_next_budget_query) {
+        s.hd_next_budget_query = s.frame_epoch + 60u;
+        DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+        if (query_local_video_memory(s, memory)) {
+            s.hd_vram_remaining = memory.Budget > memory.CurrentUsage + kHdVramHeadroom
+                ? memory.Budget - memory.CurrentUsage - kHdVramHeadroom : 0u;
+        }
+    }
+    // Permit a large image by itself. Smaller images share the frame budget.
+    if (s.hd_upload_count >= kHdImagesPerFrame || bytes > s.hd_vram_remaining ||
+        (s.hd_upload_bytes != 0u && s.hd_upload_bytes + bytes > kHdUploadPerFrame))
+        return false;
+    if (s.hd_upload_count == 0u) s.hd_first_promotion = now;
+    s.hd_upload_bytes += bytes;
+    ++s.hd_upload_count;
+    s.hd_vram_remaining -= bytes;
+    return true;
+}
+
+std::uint64_t ge_gpu_backend_pending_texture_replacement(const GeGpuDrawDescriptor &draw) noexcept {
+    auto &s = state();
+    const auto *cached = find_cached_texture(s, texture_key(draw));
+    return cached && cached->descriptor.texture_content_signature == draw.texture_content_signature
+        ? cached->pending_replacement : 0u;
+}
+
+bool ge_gpu_backend_retry_texture_replacement(const GeGpuDrawDescriptor &draw, std::uint64_t id) noexcept {
+    auto &s = state();
+    auto *cached = find_cached_texture(s, texture_key(draw));
+    if (!cached || cached->descriptor.texture_content_signature != draw.texture_content_signature ||
+        cached->descriptor.texture_replacement_id != 0u)
+        return false;
+    cached->pending_replacement = id;
+    cached->replacement_retry_epoch = s.frame_epoch + 3u;
+    return true;
+}
 
 bool ge_gpu_backend_texture_available(const GeGpuDrawDescriptor &draw) noexcept {
     Dx12GeState &s = state();
     if (!s.enabled || !draw.texture_enabled) return false;
-    if (const auto *target = find_framebuffer_target(s, draw.texture_address))
+    if (const auto *target = find_feedback_target(s, draw.texture_address))
         return target->color != nullptr;
     Dx12Texture *found = find_cached_texture(s, texture_key(draw));
     if (found == nullptr || !found->image) return false;
     found->last_used_epoch = s.frame_epoch;
     return true;
+}
+
+bool dx12_upload_replacement(const GeGpuDrawDescriptor &draw, const TextureReplacement &image) noexcept {
+    return image && image.owner && prepare_texture_upload(state(), draw, image.width, image.height,
+                                                           image.levels, {}, image);
 }
 
 bool ge_gpu_backend_upload_decoded_texture(const GeGpuDrawDescriptor &draw, std::uint32_t width,
@@ -3334,10 +5360,10 @@ void ge_gpu_backend_accumulate_color_triangles(
     std::span<const GeGpuVertex> triangle_vertices) noexcept {
     Dx12GeState &s = state();
     if (!s.enabled || triangle_vertices.empty() || triangle_vertices.size() % 3u != 0u) return;
-    const std::size_t required =
-        (s.vertices.size() + triangle_vertices.size()) * sizeof(Dx12UploadVertex) +
-        s.packed_0115_vertices.size() +
-        s.indices.size() * sizeof(std::uint32_t) + 16u;
+    const auto required = geometry_upload_layout(
+        (s.vertices.size() + triangle_vertices.size()) * sizeof(Dx12UploadVertex),
+        s.packed_0115_vertices.size(), s.raw_model_vertices.size(),
+        s.indices.size() * sizeof(std::uint32_t), s.raw_model_draw_count).total_bytes;
     if (required > kGeometryUploadCapacity ||
         s.vertices.size() > std::numeric_limits<std::uint32_t>::max()) {
         ++s.report.game_vertex_overflows;
@@ -3356,7 +5382,7 @@ void ge_gpu_backend_accumulate_color_triangles(
         }
         const std::uint32_t feedback_address = draw.texture_address & 0x001FFFF0u;
         const bool framebuffer_feedback = draw.texture_enabled &&
-            find_framebuffer_target(s, feedback_address) != nullptr;
+            find_feedback_target(s, draw.texture_address) != nullptr;
         Dx12Batch batch{};
         batch.draw = draw;
         batch.first_vertex = first;
@@ -3388,7 +5414,8 @@ void ge_gpu_backend_accumulate_hardware_triangles(
     // in the same regression window, so the original crash never proved the
     // index buffer itself guilty. 45.4 reintroduces only this one optimization;
     // the compatibility launcher can turn it off without rebuilding.
-    const bool indexed = native_indexed_draw_enabled() && !triangle_indices.empty();
+    const bool indexed = use_native_indices(vertices.size(), triangle_indices.size(),
+                                            sizeof(Dx12UploadVertex));
     const std::size_t emitted_count = triangle_indices.empty() ? vertices.size()
                                                                : triangle_indices.size();
     if (emitted_count == 0u ||
@@ -3401,10 +5428,11 @@ void ge_gpu_backend_accumulate_hardware_triangles(
 
     const std::size_t vertices_to_append = indexed ? vertices.size() : emitted_count;
     const std::size_t indices_to_append = indexed ? triangle_indices.size() : 0u;
-    const std::size_t required =
-        (s.vertices.size() + vertices_to_append) * sizeof(Dx12UploadVertex) +
-        s.packed_0115_vertices.size() +
-        (s.indices.size() + indices_to_append) * sizeof(std::uint32_t) + 16u;
+    const auto required = geometry_upload_layout(
+        (s.vertices.size() + vertices_to_append) * sizeof(Dx12UploadVertex),
+        s.packed_0115_vertices.size(), s.raw_model_vertices.size(),
+        (s.indices.size() + indices_to_append) * sizeof(std::uint32_t),
+        s.raw_model_draw_count).total_bytes;
     if (required > kGeometryUploadCapacity) {
         ++s.report.game_vertex_overflows;
         return;
@@ -3445,7 +5473,7 @@ void ge_gpu_backend_accumulate_hardware_triangles(
         const std::uint32_t logical = std::max<std::uint32_t>(1u, transform.logical_prim_batches);
         const std::uint32_t feedback_address = draw.texture_address & 0x001FFFF0u;
         const bool framebuffer_feedback = draw.texture_enabled &&
-            find_framebuffer_target(s, feedback_address) != nullptr;
+            find_feedback_target(s, draw.texture_address) != nullptr;
         Dx12Batch batch{};
         batch.draw = draw;
         batch.first_vertex = first_vertex;
@@ -3488,7 +5516,7 @@ bool ge_gpu_backend_accumulate_hardware_packed_0115(
         packed_vertices.size() != static_cast<std::size_t>(vertex_count) * kPackedStride)
         return false;
 
-    const bool indexed = native_indexed_draw_enabled() && !triangle_indices.empty();
+    const bool indexed = use_native_indices(vertex_count, triangle_indices.size(), kPackedStride);
     const std::size_t emitted_count = triangle_indices.empty()
         ? static_cast<std::size_t>(vertex_count) : triangle_indices.size();
     if (emitted_count == 0u ||
@@ -3504,9 +5532,10 @@ bool ge_gpu_backend_accumulate_hardware_packed_0115(
     const std::size_t packed_append_bytes = indexed || triangle_indices.empty()
         ? packed_vertices.size() : emitted_count * kPackedStride;
     const std::size_t index_append_count = indexed ? triangle_indices.size() : 0u;
-    const std::size_t required = s.vertices.size() * sizeof(Dx12UploadVertex) +
-        s.packed_0115_vertices.size() + packed_append_bytes +
-        (s.indices.size() + index_append_count) * sizeof(std::uint32_t) + 16u;
+    const auto required = geometry_upload_layout(s.vertices.size() * sizeof(Dx12UploadVertex),
+        s.packed_0115_vertices.size() + packed_append_bytes, s.raw_model_vertices.size(),
+        (s.indices.size() + index_append_count) * sizeof(std::uint32_t),
+        s.raw_model_draw_count).total_bytes;
     if (required > kGeometryUploadCapacity) {
         ++s.report.game_vertex_overflows;
         return false;
@@ -3549,7 +5578,7 @@ bool ge_gpu_backend_accumulate_hardware_packed_0115(
         const std::uint32_t logical = std::max<std::uint32_t>(1u, transform.logical_prim_batches);
         const std::uint32_t feedback_address = draw.texture_address & 0x001FFFF0u;
         const bool framebuffer_feedback = draw.texture_enabled &&
-            find_framebuffer_target(s, feedback_address) != nullptr;
+            find_feedback_target(s, draw.texture_address) != nullptr;
         Dx12Batch batch{};
         batch.draw = draw;
         batch.first_vertex = first_vertex;
@@ -3588,15 +5617,125 @@ bool ge_gpu_backend_accumulate_hardware_packed_0115(
     }
 }
 
+bool ge_gpu_backend_raw_model_supported() noexcept {
+    const Dx12GeState &s = state();
+    return s.raw_model_enabled && s.enabled && s.raw_model_vertex_shader != nullptr &&
+           s.root_signature != nullptr;
+}
+
+bool ge_gpu_backend_accumulate_raw_model(
+    const GeGpuDrawDescriptor &draw,
+    const GeGpuHardwareTransform &transform,
+    const GeGpuModelState &model,
+    std::span<const std::byte> vertices,
+    std::uint32_t vertex_count,
+    std::span<const std::uint32_t> triangle_indices) noexcept {
+    Dx12GeState &s = state();
+    if (!ge_gpu_backend_raw_model_supported() || vertex_count == 0u) return false;
+    const std::uint32_t stride = model.format[1];
+    if (stride == 0u || vertices.size() != static_cast<std::size_t>(vertex_count) * stride)
+        return false;
+    const bool indexed = !triangle_indices.empty();
+    const std::size_t emitted_count = indexed ? triangle_indices.size() : vertex_count;
+    if (emitted_count == 0u ||
+        (transform.primitive == 4u ? emitted_count < 3u : (emitted_count % 3u) != 0u))
+        return false;
+    if (s.raw_model_draw_count >= 4096u ||
+        s.raw_model_vertices.size() > std::numeric_limits<std::uint32_t>::max() - vertices.size() ||
+        s.indices.size() > std::numeric_limits<std::uint32_t>::max() - triangle_indices.size()) return false;
+
+    const std::size_t raw_first = s.raw_model_vertices.size();
+    const std::size_t first_index = s.indices.size();
+    const std::size_t padded_append = (vertices.size() + 3u) & ~std::size_t{3u};
+    const std::size_t required = geometry_upload_layout(
+        s.vertices.size() * sizeof(Dx12UploadVertex), s.packed_0115_vertices.size(),
+        raw_first + padded_append,
+        (first_index + triangle_indices.size()) * sizeof(std::uint32_t),
+        s.raw_model_draw_count + 1u).total_bytes;
+    if (required > kGeometryUploadCapacity) return false;
+    try {
+        s.raw_model_vertices.insert(s.raw_model_vertices.end(), vertices.begin(), vertices.end());
+        while ((s.raw_model_vertices.size() & 3u) != 0u) s.raw_model_vertices.push_back(std::byte{0});
+        for (std::uint32_t index : triangle_indices) {
+            if (index >= vertex_count) {
+                s.raw_model_vertices.resize(raw_first);
+                s.indices.resize(first_index);
+                return false;
+            }
+            s.indices.push_back(index);
+        }
+        Dx12Batch batch{};
+        batch.draw = draw;
+        batch.vertex_count = vertex_count;
+        batch.first_index = static_cast<std::uint32_t>(first_index);
+        batch.index_count = indexed ? static_cast<std::uint32_t>(triangle_indices.size()) : 0u;
+        batch.indexed = indexed;
+        batch.raw_model = true;
+        batch.first_raw_byte = static_cast<std::uint32_t>(raw_first);
+        batch.raw_stride = stride;
+        batch.raw_model_slot = static_cast<std::uint32_t>(s.raw_model_states.size());
+        GeGpuModelState model_snapshot = model;
+        model_snapshot.format[2] = batch.first_raw_byte;
+        s.raw_model_states.push_back(model_snapshot);
+        batch.logical_draw_count = std::max<std::uint32_t>(1u, transform.logical_prim_batches);
+        batch.framebuffer_feedback = draw.texture_enabled &&
+            find_feedback_target(s, draw.texture_address) != nullptr;
+        batch.feedback_address = draw.texture_address & 0x001FFFF0u;
+        batch.hardware_transform = true;
+        batch.transform = transform;
+        s.batches.push_back(std::move(batch));
+        ++s.raw_model_draw_count;
+        const std::uint32_t logical = std::max<std::uint32_t>(1u, transform.logical_prim_batches);
+        ++s.report.raw_model_draw_calls;
+        s.report.raw_model_vertices += vertex_count;
+        s.report.game_draw_calls += logical;
+        s.report.game_triangles += transform.primitive == 4u
+            ? (emitted_count > 2u ? emitted_count - 2u : 0u) : emitted_count / 3u;
+        s.report.game_vertices += emitted_count;
+        s.report.hw_transform_draw_calls += logical;
+        s.report.hw_transform_vertices += vertex_count;
+        s.report.hw_transform_prim_batches += logical;
+        s.report.hw_transform_unique_vertices_decoded += transform.unique_vertices_decoded;
+        s.report.hw_transform_index_reuses += transform.index_reuses;
+        return true;
+    } catch (...) {
+        s.raw_model_vertices.resize(raw_first);
+        if (s.raw_model_states.size() > s.raw_model_draw_count)
+            s.raw_model_states.resize(s.raw_model_draw_count);
+        s.indices.resize(first_index);
+        ++s.report.game_vertex_overflows;
+        return false;
+    }
+}
+
 void ge_gpu_backend_set_native_window(void *native_window) noexcept {
     Dx12GeState &s = state();
-    const HWND window = static_cast<HWND>(native_window);
+    const HWND window = s.use_window_copy ? nullptr : static_cast<HWND>(native_window);
+    if (s.native_window != window && s.swapchain) {
+        std::string error;
+        if (!wait_for_gpu(s, error) && s.device && SUCCEEDED(s.device->GetDeviceRemovedReason())) {
+            stop_backend_submissions(s);
+            runtime_log_error("dx12 window transition", error);
+            return;
+        }
+    }
+    s.menu_readback = false;
+    if (!window && s.enabled) {
+        try {
+            std::string error;
+            s.menu_readback = s.pending_readback_fence != 0u || ensure_frame_readback(s, error);
+            if (!s.menu_readback) runtime_log_error("dx12 menu readback", error);
+        } catch (const std::exception &error) {
+            runtime_log_error("dx12 menu readback", error.what());
+        }
+    }
     if (s.native_window == window) return;
+    s.temporal.epoch = 0;
+    s.temporal.composed_world.last_render_epoch = 0;
     if (s.swapchain) {
-        std::string ignored;
-        (void)wait_for_gpu(s, ignored);
         release_swapchain_buffers(s);
         s.swapchain.Reset();
+        close_xefg_context(s.xefg);
         s.swap_rtv_heap.Reset();
         s.swap_width = s.swap_height = 0u;
         s.direct_present_ok = false;
@@ -3620,32 +5759,62 @@ void ge_gpu_backend_set_display_framebuffer(std::uint32_t address) noexcept {
 
 bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     Dx12GeState &s = state();
+    const Dx12PerfScope timing(s.report.perf_finish_frame_calls, s.report.perf_finish_frame_ns);
+    const bool readback = s.readback_enabled || s.menu_readback;
     if (!s.enabled || !s.device) {
         clear_accumulation(s);
         ++s.frame_epoch;
         return false;
     }
-    if ((s.vertices.empty() && s.packed_0115_vertices.empty()) || s.batches.empty()) {
+    // Keep the explicit readback-only path independent of the swapchain and menu capture.
+    const bool async_copy = s.asynchronous_window_copy && s.readback_enabled && !s.native_window;
+    const bool previous_readback_ready = poll_window_readback(s, async_copy);
+    if (async_copy && Dx12PerfScope::timing_enabled() && vblank % 120u == 0u)
+        write_frame_diagnostic("[dx12-window-copy] vblank=%llu busy_intervals=%llu\n",
+                               static_cast<unsigned long long>(vblank),
+                               static_cast<unsigned long long>(s.busy_readback_intervals));
+    if (Dx12PerfScope::timing_enabled() && vblank % 60u == 0u) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+        if (query_local_video_memory(s, memory))
+            write_frame_diagnostic("[gpu-memory] vblank=%llu local_bytes=%llu budget_bytes=%llu "
+                                   "texture_bytes=%llu texture_count=%zu target_count=%zu "
+                                   "texture_heap_bytes=%llu placed_textures=%llu texture_heap_resets=%llu reserve_hits=%u\n",
+                         static_cast<unsigned long long>(vblank), static_cast<unsigned long long>(memory.CurrentUsage),
+                         static_cast<unsigned long long>(memory.Budget),
+                         static_cast<unsigned long long>(s.texture_cache_bytes), s.textures.size(), s.frame_targets.size(),
+                         static_cast<unsigned long long>(s.texture_heap_pages.size() * kTextureHeapPageSize),
+                         static_cast<unsigned long long>(s.placed_texture_creates),
+                         static_cast<unsigned long long>(s.texture_heap_resets), s.texture_reserve_hits);
+        else
+            write_frame_diagnostic("[gpu-memory] vblank=%llu local_bytes=unavailable\n",
+                                   static_cast<unsigned long long>(vblank));
+    }
+    if ((s.vertices.empty() && s.packed_0115_vertices.empty() &&
+         s.raw_model_vertices.empty()) || s.batches.empty()) {
         if (++s.missed_display_intervals > 4u) {
             s.direct_present_ok = false;
             s.presented_framebuffer = 0u;
         }
         clear_accumulation(s);
         ++s.frame_epoch;
-        return false;
+        return previous_readback_ready;
     }
 
     const std::size_t vertex_bytes = s.vertices.size() * sizeof(Dx12UploadVertex);
-    const std::size_t packed_offset = (vertex_bytes + 3u) & ~std::size_t{3u};
     const std::size_t packed_bytes = s.packed_0115_vertices.size();
-    const std::size_t index_offset = (packed_offset + packed_bytes + 3u) & ~std::size_t{3u};
+    const std::size_t raw_model_bytes = s.raw_model_vertices.size();
     const std::size_t index_bytes = s.indices.size() * sizeof(std::uint32_t);
-    const std::size_t bytes = index_offset + index_bytes;
+    const GeometryUploadLayout upload_layout = geometry_upload_layout(
+        vertex_bytes, packed_bytes, raw_model_bytes, index_bytes, s.raw_model_draw_count);
+    const std::size_t packed_offset = upload_layout.packed_offset;
+    const std::size_t raw_model_offset = upload_layout.raw_offset;
+    const std::size_t index_offset = upload_layout.index_offset;
+    const std::size_t bytes = upload_layout.total_bytes;
     if (bytes > kGeometryUploadCapacity) {
         ++s.report.game_vertex_overflows;
         clear_accumulation(s);
         ++s.frame_epoch;
-        return false;
+        return previous_readback_ready;
     }
 
     // Targets are registered once in ge_gpu_backend_record_draw(). Stage 44.6
@@ -3660,8 +5829,10 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         clear_accumulation(s);
         return false;
     }
+    log_completed_gpu_execution(s, frame);
     frame.transient_resources.clear();
     frame.texture_upload_cursor = 0u;
+    frame.raw_model_descriptor_cursor = 0u;
     if (frame.mapped_upload == nullptr ||
         (s.texture_upload_ring_enabled && frame.mapped_texture_upload == nullptr)) {
         runtime_log_error("dx12 ge", "frame upload arena is not mapped");
@@ -3672,10 +5843,25 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         std::memcpy(frame.mapped_upload, s.vertices.data(), vertex_bytes);
     if (packed_bytes != 0u)
         std::memcpy(frame.mapped_upload + packed_offset, s.packed_0115_vertices.data(), packed_bytes);
+    if (raw_model_bytes != 0u)
+        std::memcpy(frame.mapped_upload + raw_model_offset, s.raw_model_vertices.data(), raw_model_bytes);
     if (index_bytes != 0u)
         std::memcpy(frame.mapped_upload + index_offset, s.indices.data(), index_bytes);
+    for (Dx12Batch &batch : s.batches) {
+        if (!batch.raw_model) continue;
+        const std::size_t model_constant_offset = upload_layout.model_constants_offset +
+            static_cast<std::size_t>(batch.raw_model_slot) * kRawModelConstantStride;
+        if (batch.raw_model_slot >= s.raw_model_states.size()) {
+            runtime_log_error("dx12 raw model", "model-state slot is invalid");
+            clear_accumulation(s);
+            return false;
+        }
+        std::memcpy(frame.mapped_upload + model_constant_offset,
+                    &s.raw_model_states[batch.raw_model_slot], sizeof(GeGpuModelState));
+    }
 
     bool direct_possible = false;
+    s.xefg.composite_ready = false;
     if (s.native_window != nullptr) {
         std::string present_error;
         direct_possible = ensure_swapchain(s, present_error);
@@ -3696,6 +5882,11 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         return false;
     }
 
+    // The direct-queue span covers commands in this list, from texture copies
+    // through rendering/composition. DXGI Present and the resolve itself are outside it.
+    const bool time_gpu_execution = s.gpu_timestamp_frequency != 0u;
+    if (time_gpu_execution)
+        s.list->EndQuery(frame.gpu_timestamp_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0u);
     record_pending_texture_uploads(s, frame);
 
     const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(s.target_width),
@@ -3719,6 +5910,40 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     ID3D12DescriptorHeap *descriptor_heaps[]{s.srv_heap.Get(), s.sampler_heap.Get()};
     s.list->SetDescriptorHeaps(2u, descriptor_heaps);
 
+    if (s.raw_model_draw_count != 0u) {
+        if ((raw_model_bytes & 3u) != 0u) {
+            runtime_log_error("dx12 raw model", "raw vertex stream is not DWORD padded");
+            clear_accumulation(s);
+            return false;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC raw_srv{};
+        raw_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        raw_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        raw_srv.Format = DXGI_FORMAT_R32_TYPELESS;
+        raw_srv.Buffer.FirstElement = raw_model_offset / sizeof(std::uint32_t);
+        raw_srv.Buffer.NumElements = static_cast<UINT>(raw_model_bytes / sizeof(std::uint32_t));
+        raw_srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        const UINT descriptor_base = kSrvCapacity + s.frame_cursor * kRawModelDescriptorsPerFrame;
+        for (Dx12Batch &batch : s.batches) {
+            if (!batch.raw_model) continue;
+            if (frame.raw_model_descriptor_cursor + 2u > kRawModelDescriptorsPerFrame) {
+                runtime_log_error("dx12 raw model", "per-frame descriptor reservation exhausted");
+                clear_accumulation(s);
+                return false;
+            }
+            const UINT slot = descriptor_base + frame.raw_model_descriptor_cursor;
+            frame.raw_model_descriptor_cursor += 2u;
+            batch.raw_descriptor_index = slot;
+            s.device->CreateShaderResourceView(frame.upload_buffer.Get(), &raw_srv, srv_cpu(s, slot));
+            D3D12_CONSTANT_BUFFER_VIEW_DESC cbv{};
+            const std::size_t model_constant_offset = upload_layout.model_constants_offset +
+                static_cast<std::size_t>(batch.raw_model_slot) * kRawModelConstantStride;
+            cbv.BufferLocation = frame.upload_buffer->GetGPUVirtualAddress() + model_constant_offset;
+            cbv.SizeInBytes = static_cast<UINT>(kRawModelConstantStride);
+            s.device->CreateConstantBufferView(&cbv, srv_cpu(s, slot + 1u));
+        }
+    }
+
     ID3D12PipelineState *active_pipeline = nullptr;
     std::uint64_t active_pipeline_key = std::numeric_limits<std::uint64_t>::max();
     Dx12FramebufferTarget *current_target = nullptr;
@@ -3734,17 +5959,72 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     bool active_scissor_valid = false;
     std::uint32_t active_blend_fix = std::numeric_limits<std::uint32_t>::max();
     bool active_packed_0115 = false;
+    bool active_raw_model = false;
     bool active_vertex_layout_valid = false;
     D3D12_PRIMITIVE_TOPOLOGY active_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     bool touched_display = false;
     const CloudCameraCandidate *cloud_camera = select_cloud_camera(s);
+    const Dx12Batch *scene_end = nullptr;
+    const bool reconstruct_world = s.temporal.resolve_pipeline && s.temporal.reconstructing();
+    if ((reconstruct_world || s.xefg.requested || s.dlss_fg.requested) && cloud_camera && !s.menu_readback) {
+        const auto end = std::find_if(s.batches.rbegin(), s.batches.rend(), [](const Dx12Batch &batch) {
+            return (batch.draw.framebuffer_address & 0x001ffff0u) == kVcsWorldFramebuffer &&
+                   !batch.draw.through && !batch.draw.clear_mode && batch.draw.depth_test_enabled;
+        });
+        if (end != s.batches.rend()) scene_end = &*end;
+    }
+    const auto jitter = scene_end && reconstruct_world ? ge_temporal_jitter(s.temporal.upscale_frames)
+                                                       : std::array<float, 2>{};
+    const std::array<float, 2> jitter_ndc{
+        2.0f * jitter[0] / std::max<std::uint32_t>(1u, s.world_canvas_width),
+        2.0f * jitter[1] / std::max<std::uint32_t>(1u, s.world_canvas_height)};
+    bool temporal_readback = false;
+    bool display_upscaled = false;
+    const auto invalidate_draw_bindings = [&] {
+        active_pipeline = nullptr;
+        active_pipeline_key = std::numeric_limits<std::uint64_t>::max();
+        bound_srv = bound_sampler = std::numeric_limits<std::uint32_t>::max();
+        active_transform_valid = false;
+        active_pixel_valid = false;
+        active_scissor_valid = false;
+        active_blend_fix = std::numeric_limits<std::uint32_t>::max();
+        active_vertex_layout_valid = false;
+        active_raw_model = false;
+        active_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    };
+    const char *trace_route = std::getenv("PSPRECOMP_DX12_TEMPORAL_ROUTE");
+    if (trace_route && *trace_route == '1' && cloud_camera &&
+        (s.temporal.scene_frames == 245u || s.temporal.scene_frames == 670u)) {
+        std::ostringstream route;
+        route << "dx12 temporal route frame=" << s.temporal.scene_frames
+              << " display=0x" << std::hex << s.display_framebuffer;
+        for (std::size_t i = 0; i < s.batches.size(); ++i) {
+            const auto &item = s.batches[i];
+            const auto address = item.draw.framebuffer_address & 0x001FFFF0u;
+            if (!item.framebuffer_feedback && !item.draw.through) continue;
+            if (item.draw.through && !item.framebuffer_feedback && address != cloud_camera->target) continue;
+            route << ' ' << std::dec << i << ':' << std::hex << address;
+            if (item.framebuffer_feedback)
+                route << "<-" << item.feedback_address << '(' << std::dec
+                      << item.draw.texture_width << 'x' << item.draw.texture_height << ')';
+            if (item.draw.through) route << 'T';
+        }
+        runtime_log_line(route.str());
+    }
     const CloudShaderConstants clouds = cloud_present_constants(s);
+    // The temporal upscalers also collect the world camera. Only change GE
+    // bindings when the cloud pass can actually bind and draw into the world.
+    const bool cloud_pass_ready = cloud_camera != nullptr &&
+        (std::bit_cast<std::uint32_t>(clouds.camera_settings[3]) & 0x10000u) != 0u &&
+        s.cloud_history[0].image && s.cloud_history[1].image && s.cloud_march.image &&
+        s.cloud_target_pipeline && s.cloud_resolve_pipeline && s.cloud_composite_pipeline;
     const std::uint32_t cloud_target_address = cloud_camera != nullptr
         ? cloud_camera->target : 0u;
     bool clouds_injected = false;
     bool cloud_depth_writing_world_seen = false;
     static bool cloud_trace_done = false;
-    const bool trace_cloud_frame = !cloud_trace_done && cloud_camera != nullptr;
+    const bool trace_cloud_frame = !cloud_trace_done && cloud_camera != nullptr &&
+        vcs_configuration().volumetric_clouds.enabled;
     std::size_t cloud_batch_index = 0u;
     if (trace_cloud_frame) {
         std::ostringstream line;
@@ -3758,7 +6038,7 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     constexpr float black[4]{0.0f, 0.0f, 0.0f, 1.0f};
     for (const Dx12Batch &batch : s.batches) {
         const std::uint32_t address = batch.draw.framebuffer_address & 0x001FFFF0u;
-        const bool cloud_target_batch = address == cloud_target_address;
+        const bool cloud_target_batch = cloud_pass_ready && address == cloud_target_address;
         if (trace_cloud_frame && (cloud_target_batch || address == s.display_framebuffer)) {
             std::ostringstream line;
             line << "CLOUD_BATCH i=" << cloud_batch_index << " target=0x" << std::hex
@@ -3780,8 +6060,7 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         const bool fading_entities_boundary = cloud_target_batch &&
             cloud_depth_writing_world_seen && !batch.draw.clear_mode &&
             batch.draw.depth_test_enabled && !batch.draw.depth_write_enabled;
-        if (!clouds_injected && cloud_camera != nullptr &&
-            fading_entities_boundary) {
+        if (!clouds_injected && fading_entities_boundary) {
             if (trace_cloud_frame) {
                 runtime_log_line("CLOUD_INJECT before_batch=" +
                                  std::to_string(cloud_batch_index) +
@@ -3800,21 +6079,24 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                 current_target = cloud_target;
                 current_address = cloud_target_address;
                 clouds_injected = true;
-                active_pipeline = nullptr;
-                active_pipeline_key = std::numeric_limits<std::uint64_t>::max();
-                bound_srv = bound_sampler = std::numeric_limits<std::uint32_t>::max();
-                active_transform_valid = false;
-                active_pixel_valid = false;
-                active_scissor_valid = false;
-                active_blend_fix = std::numeric_limits<std::uint32_t>::max();
-                active_vertex_layout_valid = false;
-                active_topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+                invalidate_draw_bindings();
             }
         }
         ++cloud_batch_index;
         Dx12FramebufferTarget *target = address == current_address
             ? current_target : find_framebuffer_target(s, address);
+        if (address == kVcsWorldFramebuffer && s.temporal.composed_world.last_render_epoch == s.frame_epoch)
+            target = &s.temporal.composed_world;
         if (target == nullptr || !target->color || !target->depth) continue;
+
+        if (direct_possible && address == s.display_framebuffer &&
+            record_xefg_inputs(s, batch, *target, current_target)) {
+            s.list->SetGraphicsRootSignature(s.root_signature.Get());
+            s.list->SetDescriptorHeaps(2u, descriptor_heaps);
+            current_target = nullptr;
+            current_address = 0xffffffffu;
+            invalidate_draw_bindings();
+        }
 
         if (current_target != target) {
             if (current_target != nullptr)
@@ -3823,14 +6105,17 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_cpu(s, target->rtv_index);
             const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_cpu(s, target->dsv_index);
             s.list->OMSetRenderTargets(1u, &rtv, FALSE, &dsv);
+            const D3D12_VIEWPORT target_viewport{0.0f, 0.0f, static_cast<float>(target->width),
+                                                 static_cast<float>(target->height), 0.0f, 1.0f};
+            s.list->RSSetViewports(1u, &target_viewport);
 
-            // PSP EDRAM is persistent. Offscreen colors survive across display
-            // intervals and are only initialized once; the displayed surface is
-            // cleared once per interval to retain the stable Stage 44.4 behavior.
+            // PSP EDRAM persists even when this surface is being scanned out.
+            // A blended draw can use the existing color as its destination.
+            // Initialize new targets once and leave later color clears to the GE.
             const bool first_ever_use = target->last_render_epoch == 0u;
             const bool first_use_this_frame = target->last_render_epoch != s.frame_epoch;
             if (first_use_this_frame) {
-                if (first_ever_use || address == s.display_framebuffer)
+                if (first_ever_use)
                     s.list->ClearRenderTargetView(rtv, black, 0u, nullptr);
                 s.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0u, 0u, nullptr);
                 target->last_render_epoch = s.frame_epoch;
@@ -3852,10 +6137,14 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             active_topology = topology;
         }
 
-        if (!active_vertex_layout_valid || active_packed_0115 != batch.packed_0115) {
-            const D3D12_VERTEX_BUFFER_VIEW &active_vb = batch.packed_0115 ? packed_vb : vb;
-            s.list->IASetVertexBuffers(0u, 1u, &active_vb);
-            active_packed_0115 = batch.packed_0115;
+        if (!active_vertex_layout_valid || active_raw_model != batch.raw_model ||
+            active_packed_0115 != batch.packed_0115) {
+            if (!batch.raw_model) {
+                const D3D12_VERTEX_BUFFER_VIEW &active_vb = batch.packed_0115 ? packed_vb : vb;
+                s.list->IASetVertexBuffers(0u, 1u, &active_vb);
+            }
+            active_packed_0115 = batch.raw_model ? false : batch.packed_0115;
+            active_raw_model = batch.raw_model;
             active_vertex_layout_valid = true;
         }
 
@@ -3864,10 +6153,12 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         const std::uint64_t batch_pipeline_key = pipeline_key(batch.draw) |
             (batch.packed_0115 ? (std::uint64_t{1} << 63u) : 0u) |
             (batch_cull ? (std::uint64_t{1} << 62u) : 0u) |
-            (batch_accept_ccw ? (std::uint64_t{1} << 61u) : 0u);
+            (batch_accept_ccw ? (std::uint64_t{1} << 61u) : 0u) |
+            (batch.raw_model ? (std::uint64_t{1} << 60u) : 0u);
         if (active_pipeline == nullptr || batch_pipeline_key != active_pipeline_key) {
             ID3D12PipelineState *pipeline = pipeline_for(
-                s, batch.draw, batch.packed_0115, batch_cull, batch_accept_ccw, error);
+                s, batch.draw, batch.packed_0115, batch_cull, batch_accept_ccw,
+                batch.raw_model, error);
             if (pipeline == nullptr) {
                 runtime_log_error("dx12 ge pipeline", error);
                 continue;
@@ -3884,6 +6175,12 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             const std::uint32_t feedback_address = batch.feedback_address;
             Dx12FramebufferTarget *feedback = batch.framebuffer_feedback
                 ? find_framebuffer_target(s, feedback_address) : nullptr;
+            auto &composed = s.temporal.composed_world;
+            if (feedback && feedback_address == kVcsWorldFramebuffer && composed.last_render_epoch != 0u &&
+                composed.last_render_epoch == feedback->last_render_epoch) {
+                feedback = &composed;
+                if (address == s.display_framebuffer) display_upscaled = true;
+            }
             if (feedback != nullptr && feedback->color) {
                 sampler_index = ensure_sampler(s, batch.draw);
                 if (feedback == current_target) {
@@ -3927,7 +6224,8 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                     ++s.report.display_framebuffer_sampled_draws;
             } else {
                 if (Dx12Texture *texture = find_cached_texture(s, texture_key(batch.draw));
-                    texture != nullptr && texture->image) {
+                    texture != nullptr && texture->image &&
+                    (texture->pixels().empty() || texture->upload_recorded)) {
                     srv_index = texture->srv_index;
                     sampler_index = texture->sampler_index;
                 }
@@ -3941,13 +6239,18 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             s.list->SetGraphicsRootDescriptorTable(1u, sampler_gpu(s, sampler_index));
             bound_sampler = sampler_index;
         }
+        if (batch.raw_model)
+            s.list->SetGraphicsRootDescriptorTable(4u, srv_gpu(s, batch.raw_descriptor_index));
 
         const std::uint32_t logical_width = current_target != nullptr && current_target->logical_width != 0u
             ? current_target->logical_width : kReferenceWidth;
         const std::uint32_t logical_height = current_target != nullptr && current_target->logical_height != 0u
             ? current_target->logical_height : kReferenceHeight;
         const Dx12TransformConstants draw_transform =
-            make_transform_constants(batch, logical_width, logical_height);
+            make_transform_constants(batch, logical_width, logical_height,
+                scene_end && address == kVcsWorldFramebuffer && !batch.draw.through && !batch.draw.clear_mode &&
+                        current_target != &s.temporal.composed_world
+                    ? jitter_ndc : std::array<float, 2>{});
         if (!active_transform_valid ||
             std::memcmp(&draw_transform, &active_transform, sizeof(draw_transform)) != 0) {
             s.list->SetGraphicsRoot32BitConstants(
@@ -3966,15 +6269,15 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
 
         const auto scale_x = [&](std::int32_t value) {
             return static_cast<LONG>(std::clamp<std::int64_t>(
-                static_cast<std::int64_t>(value) * s.target_width /
+                static_cast<std::int64_t>(value) * current_target->width /
                     std::max<std::uint32_t>(1u, logical_width),
-                0, static_cast<std::int64_t>(s.target_width)));
+                0, static_cast<std::int64_t>(current_target->width)));
         };
         const auto scale_y = [&](std::int32_t value) {
             return static_cast<LONG>(std::clamp<std::int64_t>(
-                static_cast<std::int64_t>(value) * s.target_height /
+                static_cast<std::int64_t>(value) * current_target->height /
                     std::max<std::uint32_t>(1u, logical_height),
-                0, static_cast<std::int64_t>(s.target_height)));
+                0, static_cast<std::int64_t>(current_target->height)));
         };
         D3D12_RECT scissor{
             scale_x(batch.draw.scissor_x0), scale_y(batch.draw.scissor_y0),
@@ -4000,10 +6303,24 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         }
         if (batch.indexed)
             s.list->DrawIndexedInstanced(batch.index_count, 1u, batch.first_index,
-                                         static_cast<INT>(batch.first_vertex), 0u);
+                                         batch.raw_model ? 0 : static_cast<INT>(batch.first_vertex), 0u);
+        else if (batch.raw_model)
+            s.list->DrawInstanced(batch.vertex_count, 1u, 0u, 0u);
         else
             s.list->DrawInstanced(batch.vertex_count, 1u, batch.first_vertex, 0u);
         ++executed_batches;
+
+        if (&batch == scene_end) {
+            // The subsequent 2D draws use the reconstructed scene as their
+            // target, so fonts, radar and overlays rasterize at output scale.
+            temporal_readback = record_temporal_inputs(s, *cloud_camera, jitter);
+            s.list->SetGraphicsRootSignature(s.root_signature.Get());
+            s.list->SetDescriptorHeaps(2u, descriptor_heaps);
+            if (index_bytes) s.list->IASetIndexBuffer(&ib);
+            current_target = nullptr;
+            current_address = 0xffffffffu;
+            invalidate_draw_bindings();
+        }
 
         if (batch.draw.depth_test_enabled) s.report.depth_tested_game_draw_calls += batch.logical_draw_count;
         if (batch.draw.depth_write_enabled) s.report.depth_writing_game_draw_calls += batch.logical_draw_count;
@@ -4053,21 +6370,28 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         if (SUCCEEDED(hr)) {
             ID3D12CommandList *upload_lists[]{s.list.Get()};
             s.queue->ExecuteCommandLists(1u, upload_lists);
+            finish_texture_uploads(s, true);
             frame.fence_value = s.next_fence++;
             hr = s.queue->Signal(s.fence.Get(), frame.fence_value);
-            if (FAILED(hr))
+            if (FAILED(hr)) {
                 runtime_log_error("dx12 ge", hr_text(hr, "ID3D12CommandQueue::Signal(upload-only)"));
+                stop_backend_submissions(s);
+            }
             s.frame_cursor = (s.frame_cursor + 1u) % kFrameCount;
         } else {
+            finish_texture_uploads(s, false);
             runtime_log_error("dx12 ge", hr_text(hr, "CommandList::Close(upload-only)"));
         }
         clear_accumulation(s);
         ++s.frame_epoch;
-        return false;
+        return previous_readback_ready;
     }
 
     display_target = find_framebuffer_target(s, s.display_framebuffer);
     const bool display_ready = touched_display && display_target != nullptr && display_target->color;
+    if (!scene_end && !s.temporal.resolve_pipeline && s.temporal.diagnostic &&
+        display_ready && s.temporal.pipeline && cloud_camera)
+        temporal_readback = record_temporal_inputs(s, *cloud_camera, {});
     if (!display_ready) {
         ++s.report.frames_without_displayed_target;
         if (++s.missed_display_intervals > 4u) {
@@ -4076,7 +6400,15 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         }
     }
 
-    if (s.readback_enabled && s.readback_buffer && display_ready) {
+    if (async_copy && display_ready && s.pending_readback_fence != 0u) ++s.busy_readback_intervals;
+    const bool request_readback = readback && display_ready && s.pending_readback_fence == 0u;
+    const bool frame_readback = request_readback &&
+        ensure_frame_readback(s, error, display_target->width, display_target->height);
+    if (request_readback && !frame_readback) {
+        runtime_log_error("dx12 ge readback", error);
+        error.clear();
+    }
+    if (frame_readback) {
         transition(s.list.Get(), display_target->color.Get(), display_target->color_state,
                    D3D12_RESOURCE_STATE_COPY_SOURCE);
         display_target->color_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -4100,26 +6432,156 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         if (!recorded_present && !present_error.empty())
             runtime_log_error("dx12 ge direct present", present_error);
     }
+    const bool xefg_tagged = recorded_present && s.xefg.proxy_active && tag_xefg_present(s);
+    if (recorded_present && s.xefg.proxy_active) s.xefg.begin(s.xefg.context);
+    bool dlss_fg_evaluated = false;
+    const bool dlss_fg_active = recorded_present && s.dlss_fg.requested && s.dlss_fg.context &&
+        s.dlss_fg.real_backbuffer && s.dlss_fg.interp_backbuffer && s.dlss_fg.disable_flag;
+    if (dlss_fg_active && s.xefg.composite_ready) {
+        Dx12DlssFgFrame fg_frame{};
+        fg_frame.backbuffer = s.dlss_fg.real_backbuffer.Get();
+        fg_frame.hudless = s.xefg.color.image.Get();
+        fg_frame.depth = s.xefg.depth.image.Get();
+        fg_frame.motion = s.xefg.motion.image.Get();
+        fg_frame.output_interpolated = s.dlss_fg.interp_backbuffer.Get();
+        fg_frame.output_disable_flag = s.dlss_fg.disable_flag.Get();
+        fg_frame.swap_width = s.swap_width;
+        fg_frame.swap_height = s.swap_height;
+        fg_frame.render_width = s.xefg.depth.width;
+        fg_frame.render_height = s.xefg.depth.height;
+        fg_frame.backbuffer_format = static_cast<unsigned>(kColorFormat);
+        fg_frame.subrect_x = static_cast<unsigned>(std::max(0, s.xefg.region.x));
+        fg_frame.subrect_y = static_cast<unsigned>(std::max(0, s.xefg.region.y));
+        fg_frame.subrect_w = static_cast<unsigned>(std::max(1, s.xefg.region.width));
+        fg_frame.subrect_h = static_cast<unsigned>(std::max(1, s.xefg.region.height));
+        std::copy(s.xefg.input_projection.begin(), s.xefg.input_projection.end(), fg_frame.camera_view_to_clip);
+        GeTemporalMatrix inv_proj{};
+        if (ge_temporal_inverse(s.xefg.input_projection, inv_proj))
+            std::copy(inv_proj.begin(), inv_proj.end(), fg_frame.clip_to_camera_view);
+        const auto &p = s.xefg.input_projection;
+        const float first = std::abs(p[14] / (-p[11] - p[10]));
+        const float second = std::abs(p[14] / (p[11] - p[10]));
+        fg_frame.camera_near = std::clamp(std::min(first, second), 0.01f, 10.0f);
+        fg_frame.camera_far = std::clamp(std::max(first, second), fg_frame.camera_near + 1.0f, 10000.0f);
+        fg_frame.camera_fov = std::abs(p[5]) > 1e-4f ? 2.0f * std::atan(1.0f / std::abs(p[5])) : 1.0f;
+        fg_frame.camera_aspect = static_cast<float>(fg_frame.subrect_w) / static_cast<float>(std::max(1u, fg_frame.subrect_h));
+        fg_frame.camera_pos[0] = s.xefg.camera.camera_position[0];
+        fg_frame.camera_pos[1] = s.xefg.camera.camera_position[1];
+        fg_frame.camera_pos[2] = s.xefg.camera.camera_position[2];
+        fg_frame.camera_right[0] = s.xefg.camera.view[0];
+        fg_frame.camera_right[1] = s.xefg.camera.view[3];
+        fg_frame.camera_right[2] = s.xefg.camera.view[6];
+        fg_frame.camera_up[0] = s.xefg.camera.view[1];
+        fg_frame.camera_up[1] = s.xefg.camera.view[4];
+        fg_frame.camera_up[2] = s.xefg.camera.view[7];
+        fg_frame.camera_fwd[0] = s.xefg.camera.view[2];
+        fg_frame.camera_fwd[1] = s.xefg.camera.view[5];
+        fg_frame.camera_fwd[2] = s.xefg.camera.view[8];
+        fg_frame.jitter_x = s.xefg.input_jitter[0];
+        fg_frame.jitter_y = s.xefg.input_jitter[1];
+        fg_frame.mvec_scale_x = 1.0f / static_cast<float>(std::max(1u, fg_frame.render_width));
+        fg_frame.mvec_scale_y = 1.0f / static_cast<float>(std::max(1u, fg_frame.render_height));
+        fg_frame.frame_id = s.dlss_fg.frame_id++;
+        fg_frame.reset = s.xefg.reset_inputs || s.dlss_fg.last_tagged_world == 0u ||
+            s.xefg.input_world - s.dlss_fg.last_tagged_world > 2u;
+        dlss_fg_evaluated = s.dlss_fg.evaluate(s.dlss_fg.context, s.list.Get(), &fg_frame);
+        if (dlss_fg_evaluated) s.dlss_fg.last_tagged_world = s.xefg.input_world;
+    }
+    if (dlss_fg_active) {
+        ID3D12Resource *source_img = dlss_fg_evaluated ? s.dlss_fg.interp_backbuffer.Get()
+                                                       : s.dlss_fg.real_backbuffer.Get();
+        const D3D12_RESOURCE_STATES src_state = dlss_fg_evaluated
+            ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        ID3D12Resource *backbuffer = s.backbuffers[s.swapchain->GetCurrentBackBufferIndex()].Get();
+        transition(s.list.Get(), source_img, src_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(s.list.Get(), backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+        s.list->CopyResource(backbuffer, source_img);
+        transition(s.list.Get(), backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        transition(s.list.Get(), source_img, D3D12_RESOURCE_STATE_COPY_SOURCE, src_state);
+    }
 
+    if (time_gpu_execution) {
+        s.list->EndQuery(frame.gpu_timestamp_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1u);
+        s.list->ResolveQueryData(frame.gpu_timestamp_queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                 0u, kGpuTimestampCount, frame.gpu_timestamp_readback.Get(), 0u);
+    }
     hr = s.list->Close();
     if (FAILED(hr)) {
+        finish_texture_uploads(s, false);
         runtime_log_error("dx12 ge", hr_text(hr, "CommandList::Close"));
         clear_accumulation(s);
         return false;
     }
     ID3D12CommandList *lists[]{s.list.Get()};
-    s.queue->ExecuteCommandLists(1u, lists);
+    {
+        const Dx12PerfScope submit(s.report.perf_queue_submit_calls, s.report.perf_queue_submit_ns);
+        s.queue->ExecuteCommandLists(1u, lists);
+    }
+    finish_texture_uploads(s, true);
+    s.report.dx12_vertex_upload_bytes += vertex_bytes + packed_bytes + raw_model_bytes;
+    s.report.dx12_index_upload_bytes += index_bytes;
 
     bool presented = false;
     if (recorded_present && s.swapchain) {
-        hr = s.swapchain->Present(0u, s.swapchain_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
-        if (SUCCEEDED(hr)) {
+        if (s.xefg.proxy_active && !s.xefg.before_present(s.xefg.context, xefg_tagged))
+            (void)s.xefg.before_present(s.xefg.context, false);
+        const Dx12PerfScope present(s.report.perf_queue_present_calls, s.report.perf_queue_present_ns);
+        const bool nonblocking = s.nonblocking_present && !s.xefg.proxy_active && !frame_readback;
+        UINT flags = s.swapchain_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+        if (nonblocking) flags |= DXGI_PRESENT_DO_NOT_WAIT;
+        hr = s.swapchain->Present(0u, flags);
+        if (dlss_fg_active && dlss_fg_evaluated && SUCCEEDED(hr)) {
+            if (wait_for_fence(s, s.dlss_fg.copy_fence_value, error) &&
+                SUCCEEDED(s.texture_allocator->Reset()) &&
+                SUCCEEDED(s.texture_list->Reset(s.texture_allocator.Get(), nullptr))) {
+                ID3D12Resource *real_src = s.dlss_fg.real_backbuffer.Get();
+                ID3D12Resource *next_bb = s.backbuffers[s.swapchain->GetCurrentBackBufferIndex()].Get();
+                transition(s.texture_list.Get(), real_src,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                transition(s.texture_list.Get(), next_bb,
+                           D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+                s.texture_list->CopyResource(next_bb, real_src);
+                transition(s.texture_list.Get(), next_bb,
+                           D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+                transition(s.texture_list.Get(), real_src,
+                           D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                if (SUCCEEDED(s.texture_list->Close())) {
+                    ID3D12CommandList *copy_lists[]{s.texture_list.Get()};
+                    s.queue->ExecuteCommandLists(1u, copy_lists);
+                    s.dlss_fg.copy_fence_value = s.next_fence++;
+                    (void)s.queue->Signal(s.fence.Get(), s.dlss_fg.copy_fence_value);
+                    hr = s.swapchain->Present(0u, flags);
+                    if (SUCCEEDED(hr)) {
+                        const auto previous = s.report.generated_frames;
+                        ++s.report.generated_frames;
+                        if (previous == 0 || previous / 120u != s.report.generated_frames / 120u)
+                            runtime_log_line("dx12 DLSS-FG generated=" + std::to_string(s.report.generated_frames));
+                    }
+                }
+            }
+        }
+        if (s.xefg.proxy_active) {
+            const auto status = s.xefg.after_present(s.xefg.context);
+            s.xefg.last_present = std::chrono::steady_clock::now();
+            if (SUCCEEDED(hr) && status.enabled && status.presented > 1u && status.result == 0) {
+                const auto previous = s.report.generated_frames;
+                s.report.generated_frames += status.presented - 1u;
+                if (previous == 0 || previous / 120u != s.report.generated_frames / 120u)
+                    runtime_log_line("dx12 XeSS-FG generated=" + std::to_string(s.report.generated_frames) +
+                        " presented=" + std::to_string(status.presented));
+            }
+        }
+        if (hr == S_OK) ++s.report.dx12_present_accepted;
+        if (nonblocking && hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+            // Keep the previous swapchain image. The submitted commands still need their fence.
+            ++s.report.dx12_present_busy;
+        } else if (hr == S_OK || (!nonblocking && SUCCEEDED(hr))) {
             presented = true;
             s.direct_present_ok = true;
             s.presented_framebuffer = s.display_framebuffer;
             s.missed_display_intervals = 0u;
             s.report.gpu_frame_presented_to_window = true;
-        } else {
+        } else if (FAILED(hr)) {
             runtime_log_error("dx12 ge present", hr_text(hr, "IDXGISwapChain::Present"));
             s.direct_present_ok = false;
             s.presented_framebuffer = 0u;
@@ -4130,38 +6592,52 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     hr = s.queue->Signal(s.fence.Get(), frame.fence_value);
     if (FAILED(hr)) {
         runtime_log_error("dx12 ge", hr_text(hr, "ID3D12CommandQueue::Signal(frame)"));
+        stop_backend_submissions(s);
         clear_accumulation(s);
         return false;
     }
+    if (time_gpu_execution) {
+        frame.gpu_timestamp_vblank = vblank;
+        frame.gpu_timestamp_pending = true;
+    }
 
-    if (s.readback_enabled && s.readback_buffer && display_ready) {
-        if (!wait_for_fence(s, frame.fence_value, error)) {
+    bool copied_now = false;
+    if (frame_readback) {
+        if (async_copy) {
+            s.pending_readback_fence = frame.fence_value;
+            s.pending_readback_vblank = vblank;
+            s.pending_readback_target = s.display_framebuffer;
+        } else if (!wait_for_fence(s, frame.fence_value, error)) {
             runtime_log_error("dx12 ge readback wait", error);
         } else {
-            void *mapped = nullptr;
-            const D3D12_RANGE read_range{0u, static_cast<SIZE_T>(s.readback_bytes)};
-            hr = s.readback_buffer->Map(0u, &read_range, &mapped);
-            if (SUCCEEDED(hr) && mapped != nullptr) {
-                const auto *source = static_cast<const std::byte *>(mapped) + s.readback_footprint.Offset;
-                const std::size_t row_bytes = static_cast<std::size_t>(s.target_width) * 4u;
-                for (std::uint32_t y = 0u; y < s.target_height; ++y)
-                    std::memcpy(s.frame_rgba.data() + static_cast<std::size_t>(y) * row_bytes,
-                                source + static_cast<std::size_t>(y) * s.readback_footprint.Footprint.RowPitch,
-                                row_bytes);
-                const D3D12_RANGE no_write{0u, 0u};
-                s.readback_buffer->Unmap(0u, &no_write);
-            }
+            copied_now = publish_completed_readback(s);
         }
     }
 
+    if (temporal_readback) log_temporal_probe(s, frame.fence_value);
+
+    if (display_ready && display_upscaled) {
+        const auto count = ++s.temporal.upscale_composed_frames;
+        if (count == 1 || count % 120 == 0)
+            runtime_log_line(std::string("dx12 ") + s.temporal.upscaler_name() +
+                " composed frame=" + std::to_string(count) +
+                " display=" + std::to_string(display_target->width) + "x" +
+                std::to_string(display_target->height) + " presented=" + std::to_string(presented));
+    }
+    if (display_ready && (presented || copied_now || !readback)) {
+        s.report.presentation_width = display_target->width;
+        s.report.presentation_height = display_target->height;
+    }
     ++s.report.game_frames;
     ++s.report.transfer_submissions;
     s.report.transfer_bytes += bytes;
-    s.report.game_frame_vblank = vblank;
-    s.report.game_frame_readback_bytes = (s.readback_enabled && display_ready) ? s.frame_rgba.size() : 0u;
-    s.report.presented_framebuffer_target = display_ready ? s.display_framebuffer : 0u;
-    s.report.release_candidate_ready = s.enabled && display_ready &&
-        (presented || s.readback_enabled) && s.report.transfer_self_test_passed &&
+    if (presented || copied_now || !readback) {
+        s.report.game_frame_vblank = vblank;
+        s.report.game_frame_readback_bytes = copied_now ? game_frame_readback(s).size() : 0u;
+        s.report.presented_framebuffer_target = display_ready ? s.display_framebuffer : 0u;
+    }
+    const bool output_ready = presented || copied_now || previous_readback_ready;
+    s.report.release_candidate_ready = s.enabled && output_ready && s.report.transfer_self_test_passed &&
         s.report.offscreen_self_test_passed && s.report.texture_descriptor_layout_created &&
         s.report.depth_attachment_active && s.report.alpha_test_shader_active &&
         s.report.observed_blend_modes_pipeline_active && s.report.fog_shader_active;
@@ -4169,13 +6645,13 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
     clear_accumulation(s);
     s.frame_cursor = (s.frame_cursor + 1u) % kFrameCount;
     ++s.frame_epoch;
-    return presented || (s.readback_enabled && display_ready);
+    return output_ready;
 }
 
 bool ge_gpu_backend_copy_game_frame_rgba(std::span<std::byte> destination) noexcept {
-    const Dx12GeState &s = state();
-    if (s.frame_rgba.empty() || destination.size() < s.frame_rgba.size()) return false;
-    std::memcpy(destination.data(), s.frame_rgba.data(), s.frame_rgba.size());
+    const auto source = game_frame_readback(state());
+    if (source.empty() || destination.size() < source.size()) return false;
+    std::memcpy(destination.data(), source.data(), source.size());
     return true;
 }
 
@@ -4190,15 +6666,149 @@ std::uint32_t ge_gpu_backend_owned_framebuffer() noexcept {
 }
 std::uint32_t ge_gpu_backend_display_framebuffer() noexcept { return state().display_framebuffer; }
 std::span<const std::byte> ge_gpu_backend_game_frame_rgba() noexcept {
-    const Dx12GeState &s = state();
-    return s.frame_rgba.empty() ? std::span<const std::byte>{}
-                                : std::span<const std::byte>(s.frame_rgba.data(), s.frame_rgba.size());
+    return game_frame_readback(state());
 }
+std::span<const std::byte> ge_gpu_backend_interpolated_frame_rgba() noexcept { return {}; }
 bool ge_gpu_backend_copy_offscreen_rgba(std::span<std::byte> destination) noexcept {
     return ge_gpu_backend_copy_game_frame_rgba(destination);
 }
 void ge_gpu_backend_mark_window_presented() noexcept { state().report.gpu_frame_presented_to_window = true; }
 GeGpuBackendReport ge_gpu_backend_report() { return state().report; }
+
+bool ge_gpu_backend_reconfigure(std::string &error) {
+    auto &s = state();
+    const auto &config = vcs_configuration();
+    if (!s.enabled || !s.device || config.rendering.backend != RenderingBackend::DirectX12 ||
+        !config.rendering.dx12_ge_color || config.rendering.dx12_window_copy != s.use_window_copy)
+        return false;
+    const bool fg_wanted = config.rendering.frame_generation && config.rendering.fsr1 == Fsr1Quality::Off;
+    const bool wants_dlss = s.report.dlss_available && config.rendering.dlss != DlssQuality::Off;
+    const bool wants_fsr_temporal = !wants_dlss && s.report.fsr_temporal_available &&
+        config.rendering.fsr_temporal != Fsr1Quality::Off;
+    const bool wants_temporal = s.temporal.diagnostic || wants_dlss || wants_fsr_temporal || fg_wanted;
+    if (s.sample_count != 1u && wants_temporal) return false;
+    if (config.rendering.depth_precision != s.depth_bits) return false;
+    if (!wants_temporal && config.rendering.msaa != s.sample_count) return false;
+    if (config.rendering.fsr1 != Fsr1Quality::Off && (!s.fsr_easu_pipeline || !s.fsr_rcas_pipeline))
+        return false;
+    if (!wait_for_gpu(s, error)) return false;
+
+    const auto recycle_cloud = [&](CloudRenderTarget &target) {
+        recycle_target_srv_idle(s, target.srv_index);
+        target.image.Reset();
+        target.rtv_index = 0u;
+        target.width = target.height = 0u;
+        target.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    };
+    const auto recycle_fb = [&](Dx12FramebufferTarget &target) {
+        recycle_target_srv_idle(s, target.srv_index);
+        recycle_target_srv_idle(s, target.feedback_srv_index);
+        recycle_target_srv_idle(s, target.depth_srv_index);
+        target = {};
+    };
+    for (auto &[address, target] : s.frame_targets) recycle_fb(target);
+    s.frame_targets.clear();
+    s.known_frame_targets.clear();
+    s.last_registered_framebuffer_target = 0xFFFFFFFFu;
+    recycle_fb(s.temporal.composed_world);
+    recycle_cloud(s.temporal.motion);
+    recycle_cloud(s.temporal.depth);
+    recycle_target_srv_idle(s, s.temporal.upscale_output_srv);
+    s.temporal.upscale_output.Reset();
+    s.temporal.upscale_probe.Reset();
+    s.temporal.probe.Reset();
+    recycle_cloud(s.fsr_easu_target);
+    recycle_cloud(s.xefg.scene_color);
+    recycle_cloud(s.xefg.motion);
+    recycle_cloud(s.xefg.depth);
+    recycle_cloud(s.xefg.color);
+    s.xefg.composite_ready = false;
+    s.xefg.world_epoch = 0u;
+    s.xefg.last_tagged_world = 0u;
+    s.xefg.input_world = 0u;
+    s.dlss_fg.real_backbuffer.Reset();
+    s.dlss_fg.real_rtv_index = 0u;
+    s.dlss_fg.real_width = s.dlss_fg.real_height = 0u;
+    s.dlss_fg.interp_backbuffer.Reset();
+    s.dlss_fg.interp_width = s.dlss_fg.interp_height = 0u;
+    s.dlss_fg.disable_flag.Reset();
+    s.dlss_fg.last_tagged_world = 0u;
+    for (auto &target : s.cloud_history) recycle_cloud(target);
+    recycle_cloud(s.cloud_march);
+    s.cloud_history_index = 0u;
+    s.cloud_history_valid = false;
+    s.next_rtv = 0u;
+    s.next_dsv = 0u;
+    s.temporal.epoch = 0u;
+    s.temporal.upscale_frames = 0u;
+    s.temporal.upscale_composed_frames = 0u;
+    s.temporal.scene_frames = 0u;
+    s.report.dlss_active = false;
+    s.report.fsr_temporal_active = false;
+    s.report.dx12_native_framebuffer_targets = 0u;
+    s.report.framebuffer_targets_observed = 0u;
+
+    auto &temporal = s.temporal;
+    temporal.dlss_quality = wants_dlss ? config.rendering.dlss : DlssQuality::Off;
+    temporal.fsr_quality = wants_fsr_temporal ? config.rendering.fsr_temporal : Fsr1Quality::Off;
+    if (temporal.dlss_context && temporal.dlss_release_feature)
+        temporal.dlss_release_feature(temporal.dlss_context);
+    if (temporal.dlss_quality != DlssQuality::Off && !temporal.dlss_context &&
+        !initialize_dx12_dlss(s, error)) {
+        runtime_log_error("dx12 DLSS", error);
+        temporal.dlss_quality = DlssQuality::Off;
+        s.report.dlss_available = false;
+    }
+
+    InternalResolutionDimensions internal{}, dims{};
+    compute_dx12_render_dimensions(s, config, internal, dims);
+    if (temporal.fsr_quality != Fsr1Quality::Off) {
+        if (temporal.fsr.initialize(s.device.Get(), s.target_width, s.target_height,
+            temporal.upscale_output_width, temporal.upscale_output_height, error)) {
+            runtime_log_line(std::string("dx12 FSR provider: ") + temporal.fsr.version());
+        } else {
+            runtime_log_error("dx12 FSR temporal", error);
+            temporal.fsr_quality = Fsr1Quality::Off;
+            s.report.fsr_temporal_available = false;
+            compute_dx12_render_dimensions(s, config, internal, dims);
+        }
+    }
+    temporal.enabled = temporal.diagnostic || temporal.reconstructing() || fg_wanted;
+    if (!ensure_cloud_targets(s, error)) return false;
+    if (temporal.enabled && !ensure_temporal_pipeline(s, error)) return false;
+    if (temporal.pipeline && !create_temporal_targets(s, error)) return false;
+    if (temporal.pipeline && (temporal.reconstructing() || (temporal.diagnostic && temporal.dlss_context)) &&
+        !create_upscale_targets(s, error)) return false;
+
+    if (!configure_frame_generation(s, fg_wanted, error)) return false;
+    s.report.offscreen_width = s.target_width;
+    s.report.offscreen_height = s.target_height;
+    if (s.display_framebuffer != 0u && !ensure_framebuffer_target(s, s.display_framebuffer, error))
+        return false;
+    runtime_log_line("dx12 ge reconfigured target=" + std::to_string(s.target_width) + "x" +
+        std::to_string(s.target_height) + " upscale_out=" + std::to_string(temporal.upscale_output_width) + "x" +
+        std::to_string(temporal.upscale_output_height) + " textures_kept=" + std::to_string(s.textures.size()));
+    return true;
+}
+
+bool ge_gpu_backend_set_frame_generation(bool enabled, std::string &error) {
+    auto &s = state();
+    if (enabled && s.use_window_copy) {
+        error = "A geração de quadros requer a apresentação direta no DirectX 12.";
+        return false;
+    }
+    if (enabled && (!s.enabled || !s.report.frame_generation_available)) {
+        error = "A geração de quadros não está disponível neste adaptador.";
+        return false;
+    }
+    if (enabled == (s.xefg.requested || s.dlss_fg.requested)) return true;
+    if (!configure_frame_generation(s, enabled, error)) return false;
+    if (enabled && !s.report.frame_generation_available) {
+        error = "Não foi possível inicializar a geração de quadros neste adaptador.";
+        return false;
+    }
+    return true;
+}
 
 #else
 
@@ -4217,6 +6827,7 @@ bool initialize_ge_gpu_backend(std::string &error) {
     error.clear(); return true;
 }
 void shutdown_ge_gpu_backend() noexcept { state() = {}; }
+void shutdown_ge_gpu_backend_for_exit() noexcept { shutdown_ge_gpu_backend(); }
 bool ge_gpu_backend_active() noexcept { return false; }
 bool ge_gpu_backend_transfer_ready() noexcept { return false; }
 bool ge_gpu_backend_graphics_ready() noexcept { return false; }
@@ -4226,7 +6837,7 @@ void ge_gpu_backend_observe_camera(const std::array<float, 12> &,
                                    const std::array<float, 6> &,
                                    const std::array<float, 3> &,
                                    const GeGpuDrawDescriptor &,
-                                   std::uint32_t) noexcept {}
+                                   std::uint32_t, const std::array<float, 2> &) noexcept {}
 bool ge_gpu_backend_stage_vertices(const GeGpuDrawDescriptor &, std::span<const GeGpuVertex>) noexcept { return false; }
 bool ge_gpu_backend_texture_needed(const GeGpuDrawDescriptor &) noexcept { return false; }
 void ge_gpu_backend_prepare_texture_keys(GeGpuDrawDescriptor &) noexcept {}
@@ -4235,6 +6846,9 @@ bool ge_gpu_backend_is_framebuffer_feedback_texture(const GeGpuDrawDescriptor &)
 GeGpuWidescreenHud ge_gpu_backend_widescreen_hud(const GeGpuDrawDescriptor &) noexcept { return {}; }
 void ge_gpu_backend_note_through_extent(const GeGpuDrawDescriptor &, float, float) noexcept {}
 bool ge_gpu_backend_adopt_shared_texture(const GeGpuDrawDescriptor &) noexcept { return false; }
+bool ge_gpu_backend_try_texture_replacement(std::size_t) noexcept { return true; }
+std::uint64_t ge_gpu_backend_pending_texture_replacement(const GeGpuDrawDescriptor &) noexcept { return 0; }
+bool ge_gpu_backend_retry_texture_replacement(const GeGpuDrawDescriptor &, std::uint64_t) noexcept { return false; }
 bool ge_gpu_backend_texture_available(const GeGpuDrawDescriptor &) noexcept { return false; }
 bool ge_gpu_backend_upload_decoded_texture(const GeGpuDrawDescriptor &, std::uint32_t, std::uint32_t, std::span<const std::byte>) noexcept { return false; }
 bool ge_gpu_backend_upload_decoded_texture_chain(const GeGpuDrawDescriptor &, std::span<const GeGpuDecodedMipLevel>) noexcept { return false; }
@@ -4251,16 +6865,23 @@ bool ge_gpu_backend_presents_directly() noexcept { return false; }
 std::uint32_t ge_gpu_backend_owned_framebuffer() noexcept { return 0u; }
 std::uint32_t ge_gpu_backend_display_framebuffer() noexcept { return state().display_framebuffer; }
 std::span<const std::byte> ge_gpu_backend_game_frame_rgba() noexcept { return {}; }
+std::span<const std::byte> ge_gpu_backend_interpolated_frame_rgba() noexcept { return {}; }
 bool ge_gpu_backend_copy_offscreen_rgba(std::span<std::byte>) noexcept { return false; }
 void ge_gpu_backend_mark_window_presented() noexcept {}
 GeGpuBackendReport ge_gpu_backend_report() { return state().report; }
 
-#endif
+bool ge_gpu_backend_reconfigure(std::string &) { return false; }
+
+bool ge_gpu_backend_set_frame_generation(bool enabled, std::string &error) {
+    if (enabled) error = "Geração de quadros indisponível neste renderizador.";
+    return !enabled;
+}
 
 bool ge_gpu_backend_raw_model_supported() noexcept { return false; }
 bool ge_gpu_backend_accumulate_raw_model(const GeGpuDrawDescriptor &,
     const GeGpuHardwareTransform &, const GeGpuModelState &, std::span<const std::byte>,
     std::uint32_t, std::span<const std::uint32_t>) noexcept { return false; }
+#endif
 
 const char *ge_gpu_backend_name(GeGpuBackendKind kind) noexcept {
     switch (kind) {

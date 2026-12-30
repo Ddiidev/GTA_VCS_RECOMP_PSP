@@ -12,6 +12,9 @@
 #include "vcs_hdr_post.hpp"
 #include "vcs_runtime_log.hpp"
 #include "vcs_world_lod.hpp"
+#include "vcs_eu_world.hpp"
+#include "population_spawn_visibility.hpp"
+#include "vcs_pc_input_patch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,8 +27,12 @@
 #include <sstream>
 
 #ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -162,16 +169,20 @@ int main(int argc, char **argv) {
     try {
         const std::filesystem::path executable_directory =
             native_executable_directory(argc > 0 ? argv[0] : nullptr);
-        const vcs::BootstrapPaths paths =
-            vcs::resolve_bootstrap_paths(argc, argv, executable_directory);
-        const std::filesystem::path &root = paths.game_root;
         vcs::initialize_vcs_configuration(executable_directory);
         const vcs::VcsConfiguration &configuration = vcs::vcs_configuration();
+        const vcs::BootstrapPaths paths =
+            vcs::resolve_bootstrap_paths(argc, argv, executable_directory, configuration.game_data_directory);
+        const std::filesystem::path &root = paths.game_root;
         vcs::runtime_log_initialize(configuration);
-        vcs::runtime_log_line("bootstrap image=built-in ULUS10160 1.03");
-        vcs::runtime_log_line(std::string("bootstrap root=") + root.string());
+        const auto &boot = vcs::game_boot_image();
+        vcs::runtime_log_line(std::string("bootstrap image=built-in ") + boot.revision);
+        const auto root_utf8 = root.u8string();
+        vcs::runtime_log_line(std::string("bootstrap root=") + std::string(root_utf8.begin(), root_utf8.end()));
         vcs::runtime_log_line(std::string("rendering backend=") +
                               vcs::rendering_backend_name(configuration.rendering.backend));
+        vcs::runtime_log_line(std::string("rendering performance tuning=") +
+                              (configuration.rendering.performance_tuning ? "enabled" : "disabled"));
         validate_vcs_game_root(root);
 
         // The native world cache uses the upper 32 MiB; PSP heap/stacks still end at 0x0A000000.
@@ -180,13 +191,18 @@ int main(int argc, char **argv) {
             " RAM_MiB=" + std::to_string(runtime.memory().size() / (1024u * 1024u)));
         runtime.set_game_root(root);
         vcs::initialize_game_memory(runtime.memory());
-        const auto &boot = vcs::game_boot_image();
         const std::uint32_t user_arena_start = boot.arena_start;
         psprecomp::register_generated_functions(runtime);
+        vcs::install_european_pc_input(runtime);
+        vcs::install_european_world_hooks(runtime);
+        vcs::patches::install_european_population_spawn_visibility(runtime);
         vcs::install_project2dfx(runtime, configuration.source_path, 0u);
         // Reads [SimulateHDR] out of the same ini. The effect itself is built
         // lazily on the first frame the Vulkan backend records.
         vcs::hdr_post_configure(configuration.source_path);
+#ifdef _WIN32
+        const vcs::Win32DisplayLifetime display_lifetime;
+#endif
         vcs::install_profile(runtime, user_arena_start);
 
         std::string gpu_backend_error;
@@ -200,10 +216,10 @@ int main(int argc, char **argv) {
 
         std::cout << "VCSNative PSP bootstrap\n"
                   << "Launch mode: "
-                  << (paths.discovered_from_psp_data
-                          ? "PSP_DATA beside executable"
-                          : "explicit command-line paths") << "\n"
-                  << "Game image: built-in ULUS10160 1.03 (relocated at import)\n"
+                  << (paths.source == vcs::BootstrapSource::Configuration ? "Game.DataDirectory from INI"
+                      : paths.source == vcs::BootstrapSource::Adjacent ? "PSP_DATA beside executable"
+                      : "explicit command-line paths") << "\n"
+                  << "Game image: built-in " << boot.revision << " (relocated at import)\n"
                   << "Source SHA-256: " << boot.source_sha256 << "\n"
                   << "Entry:     " << psprecomp::hex32(boot.entry) << "\n"
                   << "Functions: " << runtime.function_count() << "\n"
@@ -217,14 +233,16 @@ int main(int argc, char **argv) {
                   << " / " << vcs::display_aspect_mode_name(configuration.display.aspect_mode)
                   << " / " << vcs::display_upscale_filter_name(configuration.display.upscale_filter)
                   << (configuration.display.fullscreen ? " / fullscreen" : " / windowed") << "\n";
-        const vcs::InternalResolutionDimensions internal_resolution =
-            vcs::resolve_internal_resolution(configuration.rendering);
+        auto internal_resolution = vcs::resolve_internal_resolution(configuration.rendering);
+        if (gpu_start.active == vcs::GeGpuBackendKind::Vulkan)
+            internal_resolution = {gpu_start.offscreen_width, gpu_start.offscreen_height};
         std::cout << "Rendering backend:    "
                   << vcs::rendering_backend_name(configuration.rendering.backend) << "\n"
                   << "Internal resolution:  " << internal_resolution.width << 'x'
                   << internal_resolution.height << " ("
-                  << vcs::internal_resolution_mode_name(
-                         configuration.rendering.internal_resolution_mode)
+                  << (configuration.rendering.fsr1 != vcs::Fsr1Quality::Off &&
+                      gpu_start.active == vcs::GeGpuBackendKind::Vulkan
+                       ? "AMD FSR 1" : vcs::internal_resolution_mode_name(configuration.rendering.internal_resolution_mode))
                   << ")\n";
         std::cout << "Multisampling:        ";
         if (configuration.rendering.msaa <= 1u)
@@ -234,7 +252,7 @@ int main(int argc, char **argv) {
                       << "x requested (clamped to adapter support)\n";
         std::cout << "Antialiasing:         ";
         if (configuration.rendering.smaa && gpu_start.active == vcs::GeGpuBackendKind::Vulkan) {
-            std::cout << "SMAA requested but not implemented on Vulkan GE\n";
+            std::cout << "FXAA\n";
         } else if (configuration.rendering.smaa && gpu_start.active == vcs::GeGpuBackendKind::DirectX12) {
             // The bundled SMAA shaders currently belong to the Vulkan postprocess
             // path.  Do not claim DX12 SMAA is active when the native GE backend
@@ -452,14 +470,24 @@ int main(int argc, char **argv) {
         }
         if (shutdown_diag) std::cerr << "[shutdown] before-display-shutdown\n";
         vcs::audio_output_shutdown();
+        // The native DX12 swapchain and DLSS context must be released while
+        // the Win32 window still exists.
+        if (gpu_final.active == vcs::GeGpuBackendKind::DirectX12)
+            vcs::shutdown_ge_gpu_backend_for_exit();
         vcs::display_window_shutdown();
         if (shutdown_diag) std::cerr << "[shutdown] after-display-shutdown\n";
-        vcs::shutdown_ge_gpu_backend();
+        if (gpu_final.active != vcs::GeGpuBackendKind::DirectX12)
+            vcs::shutdown_ge_gpu_backend();
         vcs::reset_texture_replacements();
         if (shutdown_diag) std::cerr << "[shutdown] after-gpu-shutdown\n";
         return runtime.stop_reason().empty() ? 0 : 4;
     } catch (const std::exception &e) {
+        vcs::runtime_log_error("startup/runtime", e.what());
         std::cerr << "VCSNative error: " << e.what() << "\n";
+#ifdef _WIN32
+        if (std::getenv("PSPRECOMP_LAUNCHED"))
+            MessageBoxA(nullptr, e.what(), "Vice City Stories | Vulkan", MB_ICONERROR);
+#endif
         return 1;
     }
 }

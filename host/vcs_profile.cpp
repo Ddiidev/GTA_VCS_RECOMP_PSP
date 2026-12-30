@@ -2,20 +2,32 @@
 #include "vcs_native_fast_paths.hpp"
 #include "audio_output.hpp"
 #include "display_window.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include "vcs_camera_input.hpp"
 #include "vcs_test_camera.hpp"
 #include "vcs_vehicle_input.hpp"
 #include "vcs_media_decoder.hpp"
 #include "vcs_config.hpp"
+#include "disc_preload.hpp"
 #include "graphics_settings.hpp"
 #include "vcs_world_streaming.hpp"
 #include "vcs_world_lod.hpp"
 #include "vcs_runtime_log.hpp"
 #include "graphics_clock.hpp"
 #include "mission_fps_hooks.hpp"
+#include "pal_game_clock.hpp"
 #include "weapon_timing.hpp"
 #include "swimming_timing.hpp"
 #include "vcs_fps_overlay.hpp"
+#include "frame_cadence.hpp"
 #include "texture_replacements.hpp"
 #include "framebuffer_capture.hpp"
 #include "ge_renderer.hpp"
@@ -54,6 +66,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace psprecomp {
@@ -63,6 +76,102 @@ void set_runtime_post_import_hook(RuntimePostImportHook hook) noexcept;
 
 namespace vcs {
 namespace {
+#ifdef _WIN32
+psprecomp::Runtime::RecompiledFunction original_pause_map_legend{};
+psprecomp::Runtime::RecompiledFunction original_pause_map_options{};
+GuestMapView native_pause_map;
+bool native_pause_map_drawn{};
+
+unsigned update_pause_map_view(psprecomp::GuestMemory &memory, std::uint32_t map, PauseMapMotion motion) {
+    // European Map_AE stores the map image center and half-size in PSP screen
+    // coordinates. Editing this transform keeps pan and zoom out of its menu input.
+    if (!memory.contains(map, 232u)) return 100;
+    constexpr unsigned center_x_offset = 192u;
+    constexpr unsigned center_y_offset = 196u;
+    constexpr unsigned half_size_offset = 204u;
+    const auto read = [&](unsigned offset) { return std::bit_cast<float>(memory.load32(map + offset)); };
+    const float size = read(half_size_offset);
+    const float minimum = read(224u);
+    const float maximum = read(228u);
+    if (!(minimum > 0 && minimum <= size && size <= maximum && std::isfinite(maximum))) return 100;
+    if (motion.x == 0 && motion.y == 0 && motion.zoom == 0)
+        return static_cast<unsigned>(std::lround(size * 100.0f / minimum));
+
+    constexpr float viewport_center_x = 240.0f;
+    constexpr float viewport_center_y = 115.0f;
+    constexpr float pan_step = 4.0f;
+    const auto zoom_steps = static_cast<float>(std::clamp(motion.zoom, -8, 8));
+    const float next_size = std::clamp(size * std::pow(1.18f, zoom_steps), minimum, maximum);
+    const auto update_center = [&](unsigned offset, float center, float pan) {
+        const float current = read(offset);
+        if (!std::isfinite(current)) return;
+        const float translation = (current - center) * next_size / size - pan * pan_step;
+        const float next = center + std::clamp(translation, -next_size, next_size);
+        memory.store32(map + offset, std::bit_cast<std::uint32_t>(next));
+    };
+    update_center(center_x_offset, viewport_center_x, motion.x);
+    update_center(center_y_offset, viewport_center_y, motion.y);
+    memory.store32(map + half_size_offset, std::bit_cast<std::uint32_t>(next_size));
+    return static_cast<unsigned>(std::lround(next_size * 100.0f / minimum));
+}
+
+void eu_pause_map_legend(psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+    if (!display_window_native_map_active()) {
+        original_pause_map_legend(rt, ctx);
+        return;
+    }
+
+    auto &memory = rt.memory();
+    GuestMapView view;
+    // The frontend's map settings are used by the guest raster and markers.
+    const auto frontend = memory.load32(ctx.gpr[28] + 5908u);
+    if (memory.contains(frontend, 78u)) {
+        switch (display_window_take_map_filter()) {
+        case PauseMapFilter::Extras: {
+            // The game's extras selector cycles from off through the three categories.
+            const int current = static_cast<std::int8_t>(memory.load8(frontend + 76u));
+            memory.store8(frontend + 76u, current < 2 ? static_cast<std::uint8_t>(current + 1) : 0xffu);
+            break;
+        }
+        case PauseMapFilter::Empire:
+            if (memory.load8(ctx.gpr[28] - 10001u))
+                memory.store8(frontend + 77u, memory.load8(frontend + 77u) == 0u);
+            break;
+        case PauseMapFilter::None: break;
+        }
+        view.extras = static_cast<std::int8_t>(memory.load8(frontend + 76u));
+        view.empire_available = memory.load8(ctx.gpr[28] - 10001u) != 0u;
+        view.empire_visible = memory.load8(frontend + 77u) != 0u;
+        view.waypoint = memory.load8(frontend + 18u) != 0u;
+    }
+
+    view.zoom_percent = update_pause_map_view(memory, ctx.gpr[4], display_window_take_map_motion());
+
+    // The live radar builds an eight-byte record per legend entry during the
+    // map draw. Entry zero is reserved by the original legend renderer.
+    const auto radar = memory.load32(ctx.gpr[28] + 5884u);
+    if (memory.contains(radar, 614u)) {
+        const unsigned count = std::min<unsigned>(memory.load16(radar + 612u), 75u);
+        for (unsigned i = 1; i < count; ++i) {
+            const int sprite = static_cast<std::int16_t>(memory.load16(radar + 8u + i * 8u));
+            if (sprite >= -2 && sprite <= 50) view.markers |= std::uint64_t{1} << (sprite + 2);
+        }
+        // The original legend clears these per-frame flags after reading them.
+        memory.store32(radar + 608u, 0u);
+    }
+    native_pause_map = view;
+    native_pause_map_drawn = true;
+    ctx.pc = ctx.gpr[31];
+}
+
+void eu_pause_map_options(psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+    if (display_window_native_map_active()) {
+        ctx.pc = ctx.gpr[31];
+        return;
+    }
+    original_pause_map_options(rt, ctx);
+}
+#endif
 
 struct DeflateFastPending {
     std::uint32_t return_pc{};
@@ -175,6 +284,7 @@ struct DirectoryHandle {
 
 struct VirtualDiscFile {
     std::filesystem::path native_path;
+    std::shared_ptr<DiscPreload::Snapshot> snapshot;
     std::uint32_t start_sector{};
     std::uint64_t size{};
 };
@@ -194,16 +304,23 @@ struct VirtualDiscStream {
     bool position_valid{};
 };
 
+constexpr auto kEuCustomTracksFolder = "ULES00502CUSTOMTRACKS";
+
 struct FileTable {
     std::int32_t next_fd{3};
     std::uint32_t next_virtual_sector{0x00010000u};
     std::unordered_map<std::int32_t, std::fstream> files;
+    std::unordered_map<std::int32_t, std::int64_t> async_results;
+    std::unordered_map<std::int32_t, std::filesystem::path> custom_tracks;
+    std::filesystem::path last_custom_track_read;
+    std::uint32_t last_custom_track_buffer{};
     std::unordered_set<std::int32_t> synthetic_empty_files;
     std::unordered_map<std::int32_t, DirectoryHandle> directories;
     std::unordered_map<std::int32_t, VirtualDiscHandle> virtual_disc_handles;
     std::unordered_map<std::string, VirtualDiscFile> virtual_files_by_path;
     std::map<std::uint32_t, std::string> virtual_path_by_sector;
     std::unordered_map<std::string, VirtualDiscStream> virtual_disc_streams;
+    std::unique_ptr<DiscPreload> preload;
 };
 
 struct ParsedPsmfHeader {
@@ -457,6 +574,12 @@ struct FixedPoolTable {
     std::unordered_map<std::int32_t, FixedPoolRecord> pools;
 };
 
+struct IoRelease {
+    std::uint32_t pc{};
+    std::uint32_t active_slot{};
+    std::uint32_t request{};
+};
+
 struct DeferredIoResume {
     // The UMD worker may switch to the request submitter from inside sceIoRead.
     // Host I/O is effectively instantaneous, so resuming at the request-pointer
@@ -466,14 +589,25 @@ struct DeferredIoResume {
     // the submitter has cleared the stale event state and published bit 0x4.
     std::int32_t handoff_uid{};
     std::uint32_t handoff_pc{};
-    std::uint32_t release_pc{};
+    IoRelease release{};
     std::uint64_t observed_dispatches{};
+
+    bool matches(const psprecomp::GuestMemory &memory, std::uint32_t pc, std::int32_t uid) const {
+        if (pc != release.pc) return false;
+        // A higher-priority mixer can wake during the read and receive the
+        // handoff. Only the world stream submitter can publish this request.
+        // Ordinary reads still require the exact original thread and PC.
+        return release.active_slot ? memory.load32(release.active_slot) == release.request
+                                   : uid == handoff_uid;
+    }
 };
 
 std::uint32_t io_handoff_release_pc(std::uint32_t handoff_pc) {
     switch (handoff_pc) {
     case 0x08955E7Cu: return 0x08955EA4u; // single world-stream submission
     case 0x08956258u: return 0x08956280u; // batched world-stream submission
+    case 0x089561B4u: return 0x089561DCu; // ULES00502 single world-stream submission
+    case 0x08956590u: return 0x089565B8u; // ULES00502 batched world-stream submission
     default: return handoff_pc;
     }
 }
@@ -485,20 +619,39 @@ std::uint32_t io_handoff_release_pc(std::uint32_t handoff_pc) {
 // request callback identifies the two VCS world-stream submission paths.  When
 // manager+0x274 does not yet point at this request, hold the worker until the
 // corresponding clear-event/set-0x4 transaction has committed.
-std::uint32_t uncommitted_world_stream_release_pc(psprecomp::Runtime &runtime,
-                                                   std::uint32_t request) {
-    constexpr std::uint32_t world_stream_manager = 0x08E91200u;
-    constexpr std::uint32_t active_offset = 628u;
-    if (request == 0u || !runtime.memory().contains(request, 52u) ||
-        !runtime.memory().contains(world_stream_manager + active_offset, 4u))
+std::uint32_t world_stream_manager_address(psprecomp::Runtime &runtime,
+                                           const psprecomp::AllegrexContext &ctx) {
+    // The world-stream manager is heap allocated, so its address depends on
+    // the executable revision's allocation history (ULUS10160 happened to put
+    // it at 0x08E91200).  The guest keeps the live pointer in gp+5896.
+    constexpr std::uint32_t manager_slot = 5896u;
+    if (ctx.gpr[28] == 0u || !runtime.memory().contains(ctx.gpr[28] + manager_slot, 4u))
         return 0u;
-    if (runtime.memory().load32(world_stream_manager + active_offset) == request)
-        return 0u; // already committed; ordinary per-read handoff is sufficient
+    return runtime.memory().load32(ctx.gpr[28] + manager_slot);
+}
+
+IoRelease uncommitted_world_stream_release(psprecomp::Runtime &runtime,
+                                            std::uint32_t request,
+                                            std::uint32_t world_stream_manager) {
+    constexpr std::uint32_t active_offset = 628u;
+    if (request == 0u || world_stream_manager == 0u ||
+        !runtime.memory().contains(request, 52u) ||
+        !runtime.memory().contains(world_stream_manager + active_offset, 4u))
+        return {};
+    const auto active_slot = world_stream_manager + active_offset;
+    if (runtime.memory().load32(active_slot) == request)
+        return {}; // already committed; ordinary per-read handoff is sufficient
+    // Both the callback and the return-PC route must wait for the same
+    // boundary, after the submitter has published the request and set bit 4.
+    std::uint32_t submit_pc;
     switch (runtime.memory().load32(request + 48u)) {
-    case 0x08953990u: return 0x08955EA4u;
-    case 0x089539CCu: return 0x08956280u;
-    default: return 0u;
+    case 0x08953990u: submit_pc = 0x08955E7Cu; break; // ULUS10160 single
+    case 0x089539CCu: submit_pc = 0x08956258u; break; // ULUS10160 batch
+    case 0x08953CC8u: submit_pc = 0x089561B4u; break; // ULES00502 single
+    case 0x08953D04u: submit_pc = 0x08956590u; break; // ULES00502 batch
+    default: return {};
     }
+    return {io_handoff_release_pc(submit_pc), active_slot, request};
 }
 
 std::unordered_map<std::int32_t, DeferredIoResume> deferred_io_resumes;
@@ -539,10 +692,12 @@ std::string normalized_native_path(const std::filesystem::path &path) {
     auto normalized = std::filesystem::weakly_canonical(path, error);
     if (error) normalized = std::filesystem::absolute(path, error);
     if (error) normalized = path.lexically_normal();
-    return normalized.generic_string();
+    const auto utf8 = normalized.generic_u8string();
+    return std::string(utf8.begin(), utf8.end());
 }
 
-const VirtualDiscFile *register_virtual_disc_file(const std::filesystem::path &path) {
+const VirtualDiscFile *register_virtual_disc_file(const std::filesystem::path &path,
+                                                  const std::filesystem::path &root) {
     std::error_code error;
     if (!std::filesystem::is_regular_file(path, error) || error) return nullptr;
 
@@ -562,6 +717,24 @@ const VirtualDiscFile *register_virtual_disc_file(const std::filesystem::path &p
 
     VirtualDiscFile item{};
     item.native_path = path;
+#ifdef _WIN32
+    if (vcs_configuration().rendering.backend == RenderingBackend::DirectX12 &&
+        path.lexically_relative(root).generic_string().starts_with("PSP_GAME/USRDIR/")) {
+        try {
+            if (!file_table.preload) {
+                MEMORYSTATUSEX memory{};
+                memory.dwLength = sizeof(memory);
+                const bool ample = GlobalMemoryStatusEx(&memory) && memory.ullAvailPhys >= (5ull << 30);
+                const auto *setting = std::getenv("PSPRECOMP_DX12_DISC_PRELOAD");
+                const bool enabled = ample && (!setting || std::strcmp(setting, "0") != 0);
+                file_table.preload = std::make_unique<DiscPreload>(enabled ? (1ull << 30) : 0u);
+            }
+            item.snapshot = file_table.preload->request(path, size);
+        } catch (...) {
+            // Failure to allocate the optional cache must not change sector IDs.
+        }
+    }
+#endif
     item.start_sector = file_table.next_virtual_sector;
     item.size = size;
     file_table.next_virtual_sector += static_cast<std::uint32_t>(sector_count);
@@ -593,6 +766,11 @@ struct DiscReadStats {
     std::uint64_t short_reads{};
     std::uint64_t open_failures{};
     std::uint64_t reported_events{};
+    std::uint64_t mapped_read_calls{};
+    std::uint64_t memory_reads{}, memory_bytes{};
+    std::uint64_t first_sector{UINT64_MAX};
+    std::uint64_t last_sector{};
+    std::string last_path;
 };
 DiscReadStats disc_read_stats;
 // Host time physically spent inside sceIoRead. Only accumulated while the
@@ -605,12 +783,12 @@ bool disc_read_diag_enabled() {
     return enabled;
 }
 
-std::size_t read_virtual_disc(VirtualDiscHandle &handle, std::span<std::uint8_t> output) {
+std::size_t read_virtual_disc(VirtualDiscHandle &handle, std::span<std::uint8_t> output,
+                              std::uint64_t vblank) {
     if (handle.position >= handle.length || output.empty()) return 0u;
     const std::uint64_t available = handle.length - handle.position;
     const std::size_t requested = static_cast<std::size_t>(
         std::min<std::uint64_t>(available, output.size()));
-    std::fill(output.begin(), output.begin() + requested, 0u);
 
     std::size_t written = 0u;
     while (written < requested) {
@@ -639,11 +817,31 @@ std::size_t read_virtual_disc(VirtualDiscHandle &handle, std::span<std::uint8_t>
             const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(
                 requested - written, file->size - file_offset));
 
+            if (disc_read_diag_enabled()) {
+                ++disc_read_stats.mapped_read_calls;
+                const auto first = absolute / 2048u;
+                const auto last = (absolute + chunk - 1u) / 2048u;
+                disc_read_stats.first_sector = std::min(disc_read_stats.first_sector, first);
+                disc_read_stats.last_sector = std::max(disc_read_stats.last_sector, last);
+                disc_read_stats.last_path = file->native_path.filename().string();
+            }
+
+            if (file->snapshot && file->snapshot->ready.load(std::memory_order_acquire)) {
+                std::memcpy(output.data() + written, file->snapshot->bytes.data() + file_offset, chunk);
+                written += chunk;
+                disc_read_stats.bytes_from_files += chunk;
+                ++disc_read_stats.memory_reads;
+                disc_read_stats.memory_bytes += chunk;
+                continue;
+            }
             // Reuse one host handle per registered disc file. Most world-stream
             // requests are sequential, so retain the native stream position too
             // and skip seekg() when the next chunk starts where the previous one
             // ended. The OS page cache can now do useful read-ahead instead of
             // seeing a new open/close lifetime for every PSP read.
+            static const bool log_slow_read = std::getenv("PSPRECOMP_SLOW_DISC_READ_DIAG") != nullptr;
+            const auto started = log_slow_read ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
             VirtualDiscStream &cached = file_table.virtual_disc_streams[*file_key];
             if (!cached.input.is_open()) {
                 cached.input.open(file->native_path, std::ios::binary);
@@ -673,6 +871,16 @@ std::size_t read_virtual_disc(VirtualDiscHandle &handle, std::span<std::uint8_t>
             cached.input.read(reinterpret_cast<char *>(output.data() + written),
                               static_cast<std::streamsize>(chunk));
             const auto actual = static_cast<std::size_t>(cached.input.gcount());
+            if (log_slow_read) {
+                const auto elapsed = std::chrono::steady_clock::now() - started;
+                if (elapsed >= std::chrono::milliseconds(2)) {
+                    std::cerr << "[disc-read-slow] vblank=" << vblank
+                              << " file=\"" << file->native_path.filename().string()
+                              << "\" offset=" << file_offset << " requested_bytes=" << chunk
+                              << " bytes=" << actual << " elapsed_us="
+                              << std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count() << '\n';
+                }
+            }
             cached.position += actual;
             cached.position_valid = true;
             written += actual;
@@ -698,6 +906,7 @@ std::size_t read_virtual_disc(VirtualDiscHandle &handle, std::span<std::uint8_t>
         if (zero_end <= absolute) zero_end = absolute + 1u;
         const std::size_t filled = static_cast<std::size_t>(std::min<std::uint64_t>(
             requested - written, zero_end - absolute));
+        std::fill_n(output.data() + written, filled, std::uint8_t{});
         written += filled;
         disc_read_stats.bytes_zero_filled += filled;
         ++disc_read_stats.zero_fill_events;
@@ -710,6 +919,8 @@ std::size_t read_virtual_disc(VirtualDiscHandle &handle, std::span<std::uint8_t>
                       << " handle_pos=" << handle.position << "\n";
         }
     }
+    // Preserve zero padding after a partial read without touching successful file data twice.
+    std::fill(output.begin() + written, output.begin() + requested, std::uint8_t{});
     handle.position += written;
     return written;
 }
@@ -890,28 +1101,42 @@ bool parse_atrac_header(std::span<const std::uint8_t> bytes, ParsedAtracHeader &
     return true;
 }
 
-std::filesystem::path identify_atrac_source(std::span<const std::uint8_t> header, const ParsedAtracHeader &parsed) {
+std::filesystem::path identify_atrac_source(std::span<const std::uint8_t> header, const ParsedAtracHeader &parsed,
+                                             std::uint32_t buffer) {
     // NEWS_1 and NEWS_2 have equal file sizes and the same first 3290 bytes
     // (including silent encoded frames). Compare all supplied bytes, and do
     // not pick an arbitrary unordered-map entry if the prefix is ambiguous.
     const std::size_t compare_size = std::min<std::size_t>(header.size(), parsed.file_size);
+    const auto matches_header = [&](const std::filesystem::path &path) {
+        std::vector<std::uint8_t> candidate(compare_size);
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return false;
+        input.read(reinterpret_cast<char *>(candidate.data()), static_cast<std::streamsize>(candidate.size()));
+        return input.gcount() == static_cast<std::streamsize>(candidate.size()) &&
+            std::equal(candidate.begin(), candidate.end(), header.begin());
+    };
+    // Tracks opened from the memory stick are outside the UMD's sector table.
+    const auto &custom = file_table.last_custom_track_read;
+    const auto matches_custom = [&] {
+        if (custom.empty()) return false;
+        std::error_code error;
+        return std::filesystem::file_size(custom, error) == parsed.file_size && !error && matches_header(custom);
+    };
+    const bool from_custom_buffer = buffer == file_table.last_custom_track_buffer;
+    if (from_custom_buffer && matches_custom()) return custom;
     std::filesystem::path match;
     for (const auto &[key, file] : file_table.virtual_files_by_path) {
         if (file.size != parsed.file_size) continue;
         std::string extension = file.native_path.extension().string();
         std::transform(extension.begin(), extension.end(), extension.begin(),
                        [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
-        if (extension != ".AT3" && extension != ".AA3" && extension != ".OMA") continue;
-        std::vector<std::uint8_t> candidate(compare_size);
-        std::ifstream input(file.native_path, std::ios::binary);
-        if (!input) continue;
-        input.read(reinterpret_cast<char *>(candidate.data()), static_cast<std::streamsize>(candidate.size()));
-        if (input.gcount() == static_cast<std::streamsize>(candidate.size()) &&
-            std::equal(candidate.begin(), candidate.end(), header.begin())) {
+        if (extension != ".AT3" && extension != ".AA3" && extension != ".OMA" && extension != ".GTA") continue;
+        if (matches_header(file.native_path)) {
             if (!match.empty()) return {};
             match = file.native_path;
         }
     }
+    if (match.empty() && !from_custom_buffer && matches_custom()) return custom;
     return match;
 }
 
@@ -989,10 +1214,21 @@ std::array<AtracContextState, 6> atrac_contexts{};
 std::uint32_t next_mpeg_stream_id{1u};
 std::array<AudioChannelState, 9> audio_channels{};
 std::uint64_t virtual_time_us{};
+const bool guest_clock_diag_enabled = std::getenv("PSPRECOMP_GUEST_CLOCK_DIAG") != nullptr;
+struct GuestClockFrameStats {
+    std::uint64_t idle_us{};
+    std::uint64_t poll_us{};
+    std::uint64_t starvation_us{};
+    std::uint64_t late_us{};
+};
+GuestClockFrameStats guest_clock_frame_stats;
 GraphicsRealtimeClock uncapped_clock;
 GraphicsFramePacer display_pacer;
+bool pal_realtime_gameplay{};
 std::chrono::steady_clock::duration scheduler_idle_time{};
 bool frame_time_diag_enabled();
+bool frame_limit_enabled();
+bool sleep_until_frame_deadline(std::chrono::steady_clock::time_point target);
 std::uint64_t graphics_clock_revision{};
 std::uint32_t graphics_clock_frame_rate{};
 std::uint32_t configured_game_frame_rate() noexcept {
@@ -1009,7 +1245,7 @@ bool realtime_graphics_clock() noexcept {
         return false;
 #endif
     }();
-    return uncapped_graphics() || (capped && vcs_configuration().initialized);
+    return uncapped_graphics() || pal_realtime_gameplay || (capped && vcs_configuration().initialized);
 }
 void update_uncapped_clock() { if (realtime_graphics_clock()) uncapped_clock.update(virtual_time_us); }
 void reset_graphics_clock() {
@@ -1019,9 +1255,31 @@ void reset_graphics_clock() {
     ++graphics_clock_revision;
 }
 
+// PAL waits for the introductory video and its loader before the first game
+// frame. Keep their original scheduling until that boundary. Once gameplay
+// starts, draw-list dispatches must never advance the simulation clock.
+void start_pal_gameplay_clock(psprecomp::Runtime &rt) {
+#ifdef _WIN32
+    if (pal_realtime_gameplay || !frame_limit_enabled()) return;
+    static const bool automatic = std::getenv("PSPRECOMP_REALTIME_CAPPED") == nullptr;
+    const auto &config = vcs_configuration();
+    if (!automatic || !config.initialized || config.rendering.backend != RenderingBackend::DirectX12)
+        return;
+    pal_realtime_gameplay = true;
+    reset_graphics_clock();
+    if (!patches::install_pal_game_clock(rt)) {
+        std::cerr << "[game-clock] PAL counter layout not recognized, keeping original counters\n";
+    } else if (frame_time_diag_enabled()) {
+        std::cerr << "[game-clock] PAL DX12 realtime, game/script/HUD clocks synchronized\n";
+    }
+#else
+    (void)rt;
+#endif
+}
+
 std::uint32_t virtual_display_refresh_hz() noexcept {
-    // 30 FPS is the stock game running on the PSP's 60 Hz display. Every
-    // unlocked mode renders once per virtual vblank.
+    // 30 FPS is the stock game running on the PSP's 60 Hz display. This is
+    // a display rate. PAL can still wait twice per game frame at 120 Hz.
     return std::max(60u, configured_game_frame_rate());
 }
 
@@ -1350,6 +1608,20 @@ struct ControllerState {
 };
 ControllerState controller_state{};
 std::uint64_t display_vblank_index{};
+bool display_movie_aspect_locked{};
+std::uint64_t display_movie_mode_start{};
+constexpr std::uint32_t kUsGameClockHoursAddress = 0x08BB3B40u;
+constexpr std::uint32_t kEuGameClockHoursAddress = 0x08BB3F20u;
+
+void apply_test_world_hour(psprecomp::GuestMemory &memory, std::uint64_t vblank,
+                           std::uint32_t clock_address, std::uint64_t start_vblank) {
+    const char *text = std::getenv("PSPRECOMP_TEST_WORLD_HOUR");
+    if (text == nullptr || vblank < start_vblank || !memory.contains(clock_address, 2u)) return;
+    char *end = nullptr;
+    const unsigned long hour = std::strtoul(text, &end, 10);
+    if (end == text || *end != '\0' || hour >= 24u) return;
+    memory.store8(clock_address, static_cast<std::uint8_t>(hour));
+}
 
 // Stage 9 diagnostic guard.  Setting PSPRECOMP_TIME_TICK_DISPATCHES=0 is useful
 // for isolated scheduler/I/O ordering tests, but it deliberately disables the
@@ -1369,6 +1641,11 @@ struct ControllerPulseConfig {
     std::uint8_t ly{128u};
     bool has_lx{};
     bool has_ly{};
+    std::uint8_t camera_x{128u};
+    std::uint8_t camera_y{128u};
+    std::uint8_t mouse_x{128u};
+    std::uint8_t mouse_y{128u};
+    bool mouse_aim{};
 };
 
 std::uint64_t parse_environment_u64(const char *name, std::uint64_t fallback = 0u) {
@@ -1379,12 +1656,11 @@ std::uint64_t parse_environment_u64(const char *name, std::uint64_t fallback = 0
     return end != text && *end == '\0' ? static_cast<std::uint64_t>(value) : fallback;
 }
 
-const std::array<ControllerPulseConfig, 8> &controller_pulse_configs() {
-    static const std::array<ControllerPulseConfig, 8> configs = [] {
-        std::array<ControllerPulseConfig, 8> values{};
-        constexpr std::array<const char *, 8> suffixes{"", "2", "3", "4", "5", "6", "7", "8"};
+const std::array<ControllerPulseConfig, 12> &controller_pulse_configs() {
+    static const auto configs = [] {
+        std::array<ControllerPulseConfig, 12> values{};
         for (std::size_t index = 0; index < values.size(); ++index) {
-            const std::string suffix = suffixes[index];
+            const std::string suffix = index == 0 ? "" : std::to_string(index + 1);
             const std::string prefix = "PSPRECOMP_CTRL_PULSE" + suffix;
             const std::string buttons_name = prefix + "_BUTTONS";
             const std::string start_name = prefix + "_START_VBLANK";
@@ -1404,6 +1680,15 @@ const std::array<ControllerPulseConfig, 8> &controller_pulse_configs() {
                 value.ly = static_cast<std::uint8_t>(std::min<std::uint64_t>(255u, parse_environment_u64(ly_name.c_str(), 128u)));
                 value.has_ly = true;
             }
+            value.camera_x = static_cast<std::uint8_t>(std::clamp<std::uint64_t>(
+                parse_environment_u64((prefix + "_CAMERA_X").c_str(), 128u), 1u, 255u));
+            value.camera_y = static_cast<std::uint8_t>(std::clamp<std::uint64_t>(
+                parse_environment_u64((prefix + "_CAMERA_Y").c_str(), 128u), 1u, 255u));
+            value.mouse_x = static_cast<std::uint8_t>(std::clamp<std::uint64_t>(
+                parse_environment_u64((prefix + "_MOUSE_X").c_str(), 128u), 1u, 255u));
+            value.mouse_y = static_cast<std::uint8_t>(std::clamp<std::uint64_t>(
+                parse_environment_u64((prefix + "_MOUSE_Y").c_str(), 128u), 1u, 255u));
+            value.mouse_aim = parse_environment_u64((prefix + "_MOUSE_AIM").c_str()) != 0u;
         }
         return values;
     }();
@@ -1454,7 +1739,9 @@ void dump_ram_if_requested(const psprecomp::GuestMemory &memory) {
 
 bool controller_pulse_active(const ControllerPulseConfig &pulse) {
     return display_vblank_index >= pulse.start_vblank && display_vblank_index <= pulse.end_vblank &&
-           (pulse.buttons != 0u || pulse.has_lx || pulse.has_ly);
+           (pulse.buttons != 0u || pulse.has_lx || pulse.has_ly ||
+            pulse.camera_x != 128u || pulse.camera_y != 128u || pulse.mouse_aim ||
+            pulse.mouse_x != 128u || pulse.mouse_y != 128u);
 }
 
 std::uint32_t effective_controller_buttons() {
@@ -1462,7 +1749,9 @@ std::uint32_t effective_controller_buttons() {
     // validation runs reproducible whether or not a window is open.
     std::uint32_t buttons = controller_state.buttons | display_window_buttons();
     for (const ControllerPulseConfig &pulse : controller_pulse_configs()) {
-        if (controller_pulse_active(pulse)) buttons |= pulse.buttons;
+        if (!controller_pulse_active(pulse)) continue;
+        buttons |= pulse.buttons;
+        if (pulse.mouse_aim) buttons |= 0x240u; // R and D-pad down: free aim.
     }
     return buttons;
 }
@@ -1471,10 +1760,9 @@ std::pair<std::uint8_t, std::uint8_t> effective_controller_analog() {
     std::uint8_t analog_x = controller_state.lx;
     std::uint8_t analog_y = controller_state.ly;
     const HostInputState host = display_window_input();
-    // The camera axes leave here rather than through sceCtrl: the PSP pad has
-    // no field for them. The guest reads them through the hook in
-    // generated_unit_0098.cpp.
-    vcs_camera_set_axes(host.camera_x, host.camera_y);
+    int camera_x = host.camera_x;
+    int camera_y = host.camera_y;
+    bool mouse_aim = host.mouse_aim;
     // Same reason: throttle and brake reach the guest through the vehicle's own
     // accessors, not through the pad's Cross and Square, so that W and S can
     // drive without also sprinting and jumping on foot.
@@ -1491,7 +1779,16 @@ std::pair<std::uint8_t, std::uint8_t> effective_controller_analog() {
         if (!controller_pulse_active(pulse)) continue;
         if (pulse.has_lx) analog_x = pulse.lx;
         if (pulse.has_ly) analog_y = pulse.ly;
+        if (pulse.camera_x != 128u) camera_x = pulse.camera_x - 128;
+        if (pulse.camera_y != 128u) camera_y = pulse.camera_y - 128;
+        if (pulse.mouse_x != 128u) camera_x = vcs_mouse_camera_axis(pulse.mouse_x - 128);
+        if (pulse.mouse_y != 128u) {
+            const int direction = vcs_configuration().controls.invert_camera_y ? 1 : -1;
+            camera_y = direction * vcs_mouse_camera_axis(pulse.mouse_y - 128);
+        }
+        mouse_aim = mouse_aim || pulse.mouse_aim;
     }
+    vcs_camera_set_axes(camera_x, camera_y, mouse_aim);
     return {analog_x, analog_y};
 }
 
@@ -2211,10 +2508,19 @@ struct SavedataUtilityState {
 
 SavedataUtilityState savedata_utility{};
 
+struct PalSavedAudio {
+    std::uint8_t station;
+    bool custom_tracks;
+    unsigned gameplay_frames{};
+};
+
+std::optional<PalSavedAudio> pal_saved_audio;
+
 constexpr std::uint32_t kUtilityCommonResultOffset = 0x1Cu;
 constexpr std::uint32_t kSavedataModeOffset = 0x30u;
 constexpr std::uint32_t kSavedataGameNameOffset = 0x3Cu;
 constexpr std::uint32_t kSavedataSaveNameOffset = 0x4Cu;
+constexpr std::uint32_t kSavedataSaveListOffset = 0x60u;
 constexpr std::uint32_t kSavedataFileNameOffset = 0x64u;
 constexpr std::uint32_t kSavedataDataBufferOffset = 0x74u;
 constexpr std::uint32_t kSavedataDataBufferSizeOffset = 0x78u;
@@ -2243,6 +2549,7 @@ std::string safe_savedata_component(std::string value) {
     value.erase(std::remove_if(value.begin(), value.end(), [](unsigned char c) {
         return c == '/' || c == '\\' || c == ':' || c < 0x20u;
     }), value.end());
+    if (value == "." || value == "..") return {};
     return value;
 }
 
@@ -2256,6 +2563,14 @@ std::filesystem::path savedata_root(const psprecomp::Runtime &runtime) {
     if (config.initialized && !config.executable_directory.empty())
         return config.executable_directory / "SAVEDATA";
     return runtime.game_root() / "PSP" / "SAVEDATA";
+}
+
+bool is_eu_custom_track(const psprecomp::Runtime &runtime, const std::filesystem::path &file) {
+    if (file.parent_path() != savedata_root(runtime) / kEuCustomTracksFolder) return false;
+    auto extension = file.extension().string();
+    std::transform(extension.begin(), extension.end(), extension.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return extension == ".gta";
 }
 
 std::filesystem::path translate_io_path(const psprecomp::Runtime &runtime, const std::string &guest_path) {
@@ -2294,14 +2609,40 @@ bool write_guest_file(psprecomp::Runtime &runtime, const std::filesystem::path &
                       std::uint32_t buffer, std::uint32_t size) {
     if (size == 0u) return true;
     if (buffer == 0u || !runtime.memory().contains(buffer, size)) return false;
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output) return false;
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    if (error) {
+        runtime_log_error("savedata mkdir", error.message());
+        return false;
+    }
     std::vector<std::uint8_t> data(size);
-    for (std::uint32_t index = 0u; index < size; ++index)
-        data[index] = runtime.memory().load8(buffer + index);
+    runtime.memory().copy_out(buffer, data);
+    auto pending = path;
+#ifdef _WIN32
+    pending += ".tmp." + std::to_string(GetCurrentProcessId());
+#else
+    pending += ".tmp." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+    std::ofstream output(pending, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        runtime_log_error("savedata write", "Could not open the temporary file");
+        return false;
+    }
     output.write(reinterpret_cast<const char *>(data.data()), static_cast<std::streamsize>(data.size()));
-    return output.good();
+    output.close();
+    if (output) {
+#ifdef _WIN32
+        if (MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
+        error = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+#else
+        std::filesystem::rename(pending, path, error);
+        if (!error) return true;
+#endif
+    }
+    runtime_log_error("savedata write", error ? error.message() : "Could not write the temporary file");
+    std::filesystem::remove(pending, error);
+    return false;
 }
 
 bool write_savedata_auxiliary(psprecomp::Runtime &runtime, std::uint32_t parameter_address,
@@ -2337,6 +2678,21 @@ std::uint32_t load_savedata_file(psprecomp::Runtime &runtime, std::uint32_t para
     if (!input && !bytes.empty()) return 0x80110305u;
     if (!bytes.empty()) runtime.memory().copy_in(destination, bytes);
     runtime.memory().store32(parameter_address + kSavedataDataSizeOffset, static_cast<std::uint32_t>(bytes.size()));
+    if (!raw_mode && path.filename() == "DATA.BIN" &&
+        read_fixed_string(runtime.memory(), parameter_address + kSavedataGameNameOffset, 13u) == "ULES00502") {
+        // The SIMPLEVARS block has an eight-byte tag/size header on disk.
+        constexpr std::size_t station = 8u + 0x80u;
+        constexpr std::size_t custom_tracks = 8u + 0x82u;
+        pal_saved_audio.reset();
+        if (bytes.size() >= 8u + 0xC8u && std::memcmp(bytes.data(), "SIMP\xC8\0\0\0", 8u) == 0 &&
+            bytes[station] <= 9u && bytes[custom_tracks] <= 1u) {
+            pal_saved_audio = PalSavedAudio{bytes[station], bytes[custom_tracks] != 0u};
+            if (std::getenv("PSPRECOMP_SAVEDATA_DIAG") != nullptr) {
+                std::cerr << "[savedata] PAL audio loaded station=" << +pal_saved_audio->station
+                          << " custom_tracks=" << pal_saved_audio->custom_tracks << '\n';
+            }
+        }
+    }
     return 0u;
 }
 
@@ -2348,7 +2704,6 @@ std::uint32_t save_savedata_file(psprecomp::Runtime &runtime, std::uint32_t para
     if (size > capacity || (size != 0u && (source == 0u || !runtime.memory().contains(source, size)))) {
         return raw_mode ? 0x80110328u : 0x80110388u;
     }
-    if (!write_guest_file(runtime, path, source, size)) return raw_mode ? 0x80110329u : 0x80110385u;
     if (!raw_mode) {
         if (!write_savedata_auxiliary(runtime, parameter_address, kSavedataIcon0Offset, "ICON0.PNG") ||
             !write_savedata_auxiliary(runtime, parameter_address, kSavedataIcon1Offset, "ICON1.PMF") ||
@@ -2357,11 +2712,25 @@ std::uint32_t save_savedata_file(psprecomp::Runtime &runtime, std::uint32_t para
             return 0x80110385u;
         }
     }
+    if (!write_guest_file(runtime, path, source, size)) return raw_mode ? 0x80110329u : 0x80110385u;
     // Overwriting existing files does not refresh their parent directory on
     // host filesystems. VCS chooses the last save by the slot directory's mtime.
-    std::error_code error;
-    std::filesystem::last_write_time(path.parent_path(), std::filesystem::file_time_type::clock::now(), error);
-    if (error) return raw_mode ? 0x80110329u : 0x80110385u;
+    // A timestamp failure cannot undo a successful write. The memory-stick
+    // stat implementation also accepts the timestamp from DATA.BIN.
+#ifdef _WIN32
+    const HANDLE directory = CreateFileW(path.parent_path().c_str(), FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (directory != INVALID_HANDLE_VALUE) {
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        SetFileTime(directory, nullptr, nullptr, &now);
+        CloseHandle(directory);
+    }
+#else
+    std::error_code ignored;
+    std::filesystem::last_write_time(path.parent_path(), std::filesystem::file_time_type::clock::now(), ignored);
+#endif
     return 0u;
 }
 
@@ -2470,17 +2839,90 @@ std::uint32_t query_savedata_sizes(psprecomp::Runtime &runtime, std::uint32_t pa
     return 0u;
 }
 
+std::uint32_t choose_savedata_slot(psprecomp::Runtime &runtime, std::uint32_t address,
+                                   std::string_view filename, bool saving, bool list) {
+    auto &memory = runtime.memory();
+    const auto game = read_fixed_string(memory, address + kSavedataGameNameOffset, 13u);
+    if (game.empty() || game != safe_savedata_component(game)) return 0x80110004u;
+    const auto requested = read_fixed_string(memory, address + kSavedataSaveNameOffset, 20u);
+    const auto root = savedata_root(runtime);
+    const auto allowed = [](const std::string &name) {
+        return !name.empty() && name.size() < 20 && std::all_of(name.begin(), name.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '_' || c == '-';
+        });
+    };
+    std::vector<std::string> slots;
+    const auto add = [&](const std::string &name) {
+        if (allowed(name) && std::find(slots.begin(), slots.end(), name) == slots.end())
+            slots.push_back(name);
+    };
+    if (list) {
+        const auto names = memory.load32(address + kSavedataSaveListOffset);
+        for (std::uint32_t i = 0; names && i < 128 && memory.contains(names + i * 20, 20); ++i) {
+            const auto name = read_fixed_string(memory, names + i * 20, 20);
+            if (name.empty()) break;
+            add(name);
+        }
+    }
+    if (slots.empty()) {
+        add(requested);
+        if (!saving && list && std::filesystem::is_directory(root)) {
+            for (const auto &entry : std::filesystem::directory_iterator(root)) {
+                if (!entry.is_directory()) continue;
+                const auto name = entry.path().filename().string();
+                if (name.starts_with(game)) add(name.substr(game.size()));
+            }
+            std::sort(slots.begin(), slots.end());
+        }
+    }
+    std::vector<std::wstring> labels;
+    unsigned preferred = 0;
+    for (auto slot = slots.begin(); slot != slots.end();) {
+        const bool exists = std::filesystem::is_regular_file(root / (game + *slot) / filename);
+        if (!saving && !exists) {
+            slot = slots.erase(slot);
+            continue;
+        }
+        if (*slot == requested) preferred = static_cast<unsigned>(labels.size());
+        auto label = std::wstring(slot->begin(), slot->end());
+        if (slot->size() == 5 && slot->starts_with("S92F") && slot->back() >= '0' && slot->back() <= '9')
+            label = L"Slot " + std::to_wstring(slot->back() - '0' + 1);
+        if (saving) label += exists ? L"  ·  ocupado" : L"  ·  livre";
+        labels.push_back(std::move(label));
+        ++slot;
+    }
+#ifdef _WIN32
+    if (display_window_save_dialog_available()) {
+        const auto selected = display_window_choose_save_slot(labels, saving, preferred);
+        reset_graphics_clock();
+        if (labels.empty()) return saving ? 0x80110381u : 0x80110307u;
+        if (!selected || *selected >= slots.size()) return 1u; // PSP dialog canceled.
+        preferred = static_cast<unsigned>(*selected);
+    }
+#endif
+    if (slots.empty()) return saving ? 0x80110381u : 0x80110307u;
+    const auto &selected = slots[preferred];
+    const auto save_address = address + kSavedataSaveNameOffset;
+    memory.zero(save_address, 20u);
+    memory.copy_in(save_address, std::span(reinterpret_cast<const std::uint8_t *>(selected.data()), selected.size()));
+    return 0u;
+}
+
 std::uint32_t execute_savedata_operation(psprecomp::Runtime &runtime, std::uint32_t parameter_address) {
     const std::uint32_t mode = runtime.memory().load32(parameter_address + kSavedataModeOffset);
     const std::string file_name_value = safe_savedata_component(read_fixed_string(
         runtime.memory(), parameter_address + kSavedataFileNameOffset, 13u));
     const std::string file_name = file_name_value.empty() ? "DATA.BIN" : file_name_value;
+    if (mode >= 2u && mode <= 5u) {
+        const auto result = choose_savedata_slot(runtime, parameter_address, file_name, mode % 2 == 1, mode >= 4u);
+        if (result != 0u) return result;
+    }
     const auto directory = savedata_directory(runtime, parameter_address);
     const auto data_path = directory / file_name;
     switch (mode) {
     case 0u: // AUTOLOAD
     case 2u: // LOAD
-    case 4u: // LISTLOAD (selected saveName is already supplied by the game)
+    case 4u: // LISTLOAD
         return load_savedata_file(runtime, parameter_address, data_path, false);
     case 1u: // AUTOSAVE
     case 3u: // SAVE
@@ -2970,11 +3412,14 @@ void promote_expired_delays() {
         std::uint64_t sequence{};
     };
     std::vector<ExpiredDelay> expired;
-    expired.reserve(thread_table.threads.size());
     for (const auto &[uid, thread] : thread_table.threads) {
-        if (thread.state == ThreadState::Delayed && thread.delay_until_us <= virtual_time_us)
+        if (thread.state == ThreadState::Delayed && thread.delay_until_us <= virtual_time_us) {
+            // Most clock ticks wake nobody. Allocate only on the first wakeup.
+            if (expired.empty()) expired.reserve(thread_table.threads.size());
             expired.push_back(ExpiredDelay{uid, thread.delay_until_us, thread.delay_sequence});
+        }
     }
+    if (expired.empty()) return;
     // unordered_map iteration must never decide PSP scheduling order.  Kernel
     // wakeups are replayed by deadline and by the order in which the waits were
     // armed, with UID only as a final total-order guard.
@@ -3018,7 +3463,17 @@ bool activate_next_thread(psprecomp::AllegrexContext &ctx, const char *reason) {
                 const auto before = measured ? std::chrono::steady_clock::now()
                                              : std::chrono::steady_clock::time_point{};
                 const auto deadline = uncapped_clock.deadline(earliest);
-#if defined(__linux__)
+#if defined(_WIN32)
+                if (pal_realtime_gameplay) {
+                    // A premature wake with no ready PSP thread would look
+                    // like a scheduler deadlock. Finish the last 0.5 ms here.
+                    const auto wake = deadline - std::chrono::microseconds(500);
+                    if (wake > std::chrono::steady_clock::now()) sleep_until_frame_deadline(wake);
+                    while (std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+                } else {
+                    std::this_thread::sleep_until(deadline);
+                }
+#elif defined(__linux__)
                 // Match the old limiter's low-latency tail, but only while
                 // every PSP thread is blocked. Frequent full sleeps let
                 // autonomous CPU power management undershoot the next frame's
@@ -3032,7 +3487,12 @@ bool activate_next_thread(psprecomp::AllegrexContext &ctx, const char *reason) {
 #endif
                 if (measured) scheduler_idle_time += std::chrono::steady_clock::now() - before;
                 update_uncapped_clock();
-            } else virtual_time_us = std::max(virtual_time_us, earliest);
+            } else {
+                const auto next_time = std::max(virtual_time_us, earliest);
+                if (guest_clock_diag_enabled)
+                    guest_clock_frame_stats.idle_us += next_time - virtual_time_us;
+                virtual_time_us = next_time;
+            }
             promote_expired_delays();
         }
     }
@@ -3133,7 +3593,7 @@ bool delay_current_thread(psprecomp::Runtime &runtime, psprecomp::AllegrexContex
 bool defer_current_thread_for_io_handoff(psprecomp::Runtime &runtime,
                                           psprecomp::AllegrexContext &ctx,
                                           std::uint32_t return_value,
-                                          std::uint32_t release_pc_hint = 0u) {
+                                          IoRelease release) {
     const std::int32_t worker_uid = thread_table.current_uid;
     auto worker = thread_table.threads.find(worker_uid);
     if (worker == thread_table.threads.end()) {
@@ -3142,7 +3602,7 @@ bool defer_current_thread_for_io_handoff(psprecomp::Runtime &runtime,
     }
 
     // With nobody else ready there is no submitter/worker race to break.
-    if (best_ready_thread() == thread_table.continuations.end()) {
+    if (thread_table.continuations.empty()) {
         ctx.set_gpr(2, return_value);
         return false;
     }
@@ -3160,20 +3620,20 @@ bool defer_current_thread_for_io_handoff(psprecomp::Runtime &runtime,
     }
 
     const std::uint32_t handoff_pc = ctx.pc;
-    const std::uint32_t release_pc = release_pc_hint != 0u
-        ? release_pc_hint
-        : io_handoff_release_pc(handoff_pc);
+    if (release.pc == 0u) release.pc = io_handoff_release_pc(handoff_pc);
     deferred_io_resumes[worker_uid] =
-        DeferredIoResume{thread_table.current_uid, handoff_pc, release_pc, 0u};
+        DeferredIoResume{thread_table.current_uid, handoff_pc, release, 0u};
     refresh_vcs_post_dispatch_hook();
     if (std::getenv("PSPRECOMP_UMD_STREAM_DIAG") != nullptr ||
         std::getenv("PSPRECOMP_SCHED_DIAG") != nullptr) {
-        std::cerr << "[io-handoff] arm worker=" << worker_uid
+        std::cerr << "[io-handoff] arm vblank=" << display_vblank_index
+                  << " worker=" << worker_uid
                   << " worker_name=" << worker->second.name
                   << " worker_resume=" << psprecomp::hex32(suspended.pc)
                   << " handoff_uid=" << thread_table.current_uid
                   << " handoff_pc=" << psprecomp::hex32(handoff_pc)
-                  << " release_pc=" << psprecomp::hex32(release_pc)
+                  << " release_pc=" << psprecomp::hex32(release.pc)
+                  << " request=" << psprecomp::hex32(release.request)
                   << " result=" << return_value << "\n";
     }
     return true;
@@ -3915,10 +4375,8 @@ void vcs_post_dispatch_hook(psprecomp::Runtime &rt, psprecomp::AllegrexContext &
                   << "\n";
     }
     if (collision_chain_trace_in_window()) {
-        const std::uint32_t root_start = static_cast<std::uint32_t>(
-            parse_environment_u64("PSPRECOMP_COLLISION_CHAIN_TRACE_ROOT_START", 0x0899F9ECu));
-        const std::uint32_t root_end = static_cast<std::uint32_t>(
-            parse_environment_u64("PSPRECOMP_COLLISION_CHAIN_TRACE_ROOT_END", root_start));
+        const std::uint32_t root_start = collision_chain_trace_root_start();
+        const std::uint32_t root_end = collision_chain_trace_root_end();
         if (dispatch_pc >= root_start && dispatch_pc <= root_end) {
             std::cerr << "[collision-outer-exit] vblank=" << display_vblank_index
                       << " uid=" << dispatch_thread_uid
@@ -3966,26 +4424,27 @@ void vcs_post_dispatch_hook(psprecomp::Runtime &rt, psprecomp::AllegrexContext &
 
     if (deferred_io_resumes.empty()) return;
 
-    std::vector<std::int32_t> completed;
-    completed.reserve(deferred_io_resumes.size());
-    for (auto &[worker_uid, barrier] : deferred_io_resumes) {
-        ++barrier.observed_dispatches;
-        if (dispatch_thread_uid == barrier.handoff_uid && dispatch_pc == barrier.release_pc)
-            completed.push_back(worker_uid);
-    }
-    if (completed.empty()) return;
-
-    for (const std::int32_t worker_uid : completed) {
-        const auto barrier = deferred_io_resumes.find(worker_uid);
+    // Enqueue in the same traversal order and preempt only after all matching
+    // barriers are released. This avoids allocating a list on every dispatch.
+    bool released = false;
+    for (auto barrier = deferred_io_resumes.begin(); barrier != deferred_io_resumes.end();) {
+        ++barrier->second.observed_dispatches;
+        if (!barrier->second.matches(rt.memory(), dispatch_pc, dispatch_thread_uid)) {
+            ++barrier;
+            continue;
+        }
+        const auto worker_uid = barrier->first;
         const auto worker = thread_table.threads.find(worker_uid);
-        if (barrier == deferred_io_resumes.end()) continue;
         if (worker != thread_table.threads.end() && worker->second.state == ThreadState::IoDeferred) {
             if (std::getenv("PSPRECOMP_UMD_STREAM_DIAG") != nullptr ||
                 std::getenv("PSPRECOMP_SCHED_DIAG") != nullptr) {
-                std::cerr << "[io-handoff] release worker=" << worker_uid
+                std::cerr << "[io-handoff] release vblank=" << display_vblank_index
+                          << " worker=" << worker_uid
                           << " handoff_uid=" << barrier->second.handoff_uid
                           << " handoff_pc=" << psprecomp::hex32(barrier->second.handoff_pc)
-                          << " release_pc=" << psprecomp::hex32(barrier->second.release_pc)
+                          << " release_pc=" << psprecomp::hex32(barrier->second.release.pc)
+                          << " release_uid=" << dispatch_thread_uid
+                          << " request=" << psprecomp::hex32(barrier->second.release.request)
                           << " observed=" << barrier->second.observed_dispatches
                           << " resume=" << psprecomp::hex32(worker->second.suspended_context.pc)
                           << "\n";
@@ -3996,8 +4455,10 @@ void vcs_post_dispatch_hook(psprecomp::Runtime &rt, psprecomp::AllegrexContext &
                 enqueue_continuation(worker_uid, worker->second.suspended_context);
             }
         }
-        deferred_io_resumes.erase(barrier);
+        barrier = deferred_io_resumes.erase(barrier);
+        released = true;
     }
+    if (!released) return;
     refresh_vcs_post_dispatch_hook();
 
     // The completed read worker normally has higher PSP priority than the
@@ -4007,7 +4468,7 @@ void vcs_post_dispatch_hook(psprecomp::Runtime &rt, psprecomp::AllegrexContext &
     const auto best = best_ready_thread();
     if (current == thread_table.threads.end() || current->second.state != ThreadState::Running ||
         best == thread_table.continuations.end() ||
-        thread_priority(best->uid) >= thread_priority(thread_table.current_uid)) return;
+        thread_priority(best->uid) >= current->second.priority) return;
 
     enqueue_continuation(thread_table.current_uid, ctx);
     (void)activate_next_thread(ctx, "io-handoff-complete");
@@ -4040,13 +4501,59 @@ struct FrameTimeStats {
     // recompiled MIPS execution -- the two are attacked in completely different
     // ways, so the split has to be visible.
     std::chrono::steady_clock::duration present_time{};
+    std::chrono::steady_clock::duration pre_present_time{};
+    std::chrono::steady_clock::duration gpu_finish_time{};
+    std::chrono::steady_clock::duration window_path_time{};
     std::chrono::steady_clock::duration pacing_time{};
+    std::chrono::steady_clock::duration diagnostics_time{};
+    struct {
+        std::chrono::steady_clock::duration requested_wait{};
+        std::chrono::steady_clock::duration wake_lateness{};
+        std::chrono::steady_clock::duration finish_lateness{};
+        std::chrono::steady_clock::duration already_late{};
+        std::chrono::steady_clock::duration clipped_lead{};
+        std::uint64_t guest_target_us{};
+        std::chrono::steady_clock::duration elapsed_since_anchor{};
+        unsigned fallback_sleeps{};
+        bool sampled{};
+    } limiter;
     std::chrono::steady_clock::time_point last_vblank{};
+#ifdef _WIN32
+    std::optional<std::uint64_t> last_thread_cpu_ticks;
+    std::optional<std::uint64_t> last_thread_cpu_cycles;
+    std::uint64_t ge_thread_cpu_cycles{};
+    std::uint64_t ge_thread_cpu_cycle_samples{};
+#endif
     std::uint64_t ge_calls{};
     std::uint64_t last_guest_time{};
     bool started{};
 };
 FrameTimeStats frame_time_stats;
+
+#ifdef _WIN32
+bool frame_cpu_diag_enabled() noexcept {
+    static const bool enabled = std::getenv("PSPRECOMP_FRAME_CPU_DIAG") != nullptr;
+    return enabled;
+}
+
+std::optional<std::uint64_t> frame_thread_cpu_ticks() noexcept {
+    if (!frame_cpu_diag_enabled()) return std::nullopt;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+        return std::nullopt;
+    const auto ticks = [](const FILETIME &time) {
+        return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32u) | time.dwLowDateTime;
+    };
+    return ticks(kernel) + ticks(user);
+}
+
+std::optional<std::uint64_t> current_thread_cpu_cycles() noexcept {
+    if (!frame_cpu_diag_enabled()) return std::nullopt;
+    ULONG64 cycles{};
+    if (!QueryThreadCycleTime(GetCurrentThread(), &cycles)) return std::nullopt;
+    return cycles;
+}
+#endif
 
 // Presentation census, reported at shutdown.  See the call site for why.
 std::uint64_t swapchain_presents{};
@@ -4131,8 +4638,8 @@ void dump_gpu_internal_frame_if_requested(std::uint64_t vblank) {
     if (dumped >= count || requested == 0u || vblank < requested ||
         (vblank - requested) / interval < dumped) return;
     const GeGpuBackendReport report = ge_gpu_backend_report();
-    if (report.game_frame_vblank == 0u || report.offscreen_width == 0u ||
-        report.offscreen_height == 0u || report.game_frame_readback_bytes == 0u) return;
+    if (report.game_frame_vblank == 0u || report.frame_width() == 0u ||
+        report.frame_height() == 0u || report.game_frame_readback_bytes == 0u) return;
     std::vector<std::byte> rgba(report.game_frame_readback_bytes);
     if (!ge_gpu_backend_copy_game_frame_rgba(rgba)) return;
     std::filesystem::path output_path;
@@ -4141,8 +4648,8 @@ void dump_gpu_internal_frame_if_requested(std::uint64_t vblank) {
         output_path = path;
     } else {
         std::ostringstream name;
-        name << "VCSNative_internal_" << report.offscreen_width << 'x'
-             << report.offscreen_height << "_vblank_" << std::setw(6)
+        name << "VCSNative_internal_" << report.frame_width() << 'x'
+             << report.frame_height() << "_vblank_" << std::setw(6)
              << std::setfill('0') << report.game_frame_vblank << ".ppm";
         output_path = name.str();
     }
@@ -4153,19 +4660,17 @@ void dump_gpu_internal_frame_if_requested(std::uint64_t vblank) {
     }
     std::ofstream output(output_path, std::ios::binary | std::ios::trunc);
     if (!output) return;
-    output << "P6\n" << report.offscreen_width << ' ' << report.offscreen_height << "\n255\n";
-    for (std::size_t offset = 0u; offset + 3u < rgba.size(); offset += 4u) {
-        const char rgb[3]{
-            static_cast<char>(rgba[offset + 0u]),
-            static_cast<char>(rgba[offset + 1u]),
-            static_cast<char>(rgba[offset + 2u]),
-        };
-        output.write(rgb, sizeof(rgb));
+    output << "P6\n" << report.frame_width() << ' ' << report.frame_height() << "\n255\n";
+    const auto pixels = rgba.size() / 4u;
+    std::vector<std::byte> rgb(pixels * 3u);
+    for (std::size_t pixel = 0; pixel < pixels; ++pixel) {
+        std::memcpy(rgb.data() + pixel * 3u, rgba.data() + pixel * 4u, 3u);
     }
+    output.write(reinterpret_cast<const char *>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
     if (output.good()) {
         ++dumped;
         std::cerr << "[gpu-internal-frame] vblank=" << report.game_frame_vblank
-                  << " resolution=" << report.offscreen_width << 'x' << report.offscreen_height
+                  << " resolution=" << report.frame_width() << 'x' << report.frame_height()
                   << " changed_pixels=" << report.game_frame_changed_pixels
                   << " checksum=" << report.game_frame_checksum
                   << " depth_attachment=" << report.depth_attachment_active
@@ -4353,6 +4858,28 @@ bool frame_limit_enabled() {
     return enabled;
 }
 
+bool sleep_until_frame_deadline(std::chrono::steady_clock::time_point target) {
+#ifdef _WIN32
+    // A regular Win32 sleep can overshoot by a scheduler tick. Use the
+    // high-resolution timer without changing the system-wide timer period.
+    static const std::unique_ptr<void, decltype(&CloseHandle)> timer(
+        CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                               TIMER_MODIFY_STATE | SYNCHRONIZE), &CloseHandle);
+    if (timer) {
+        using TimerTick = std::chrono::duration<std::int64_t, std::ratio<1, 10'000'000>>;
+        const auto remaining = std::chrono::ceil<TimerTick>(target - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) return false;
+        LARGE_INTEGER due{};
+        due.QuadPart = -remaining.count();
+        if (SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE) &&
+            WaitForSingleObject(timer.get(), INFINITE) == WAIT_OBJECT_0)
+            return false;
+    }
+#endif
+    std::this_thread::sleep_until(target);
+    return true;
+}
+
 void limit_frame_rate() {
     // With a wall clock the vblank deadline belongs to the waiting PSP
     // thread. Sleeping here would block every emulated thread, then release
@@ -4362,19 +4889,71 @@ void limit_frame_rate() {
 
     static bool anchored = false;
     static std::uint64_t revision = 0;
-    if (revision != graphics_clock_revision) { anchored = false; revision = graphics_clock_revision; }
     static std::chrono::steady_clock::time_point wall_anchor{};
     static std::uint64_t guest_anchor = 0u;
+    static std::chrono::steady_clock::time_point last_release{};
+    static std::uint64_t last_guest_us = 0u;
+    static std::uint64_t smooth_period_us = 0u;
+    static bool previous_slow_frame = false;
+    static const bool limit_vblank_lead = [] {
+        const char *value = std::getenv("PSPRECOMP_LIMIT_VBLANK_LEAD");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    // Smooth pacing: when the guest clock jumps ahead in one frame (starvation
+    // ticks after a heavy frame, or a missed vblank), the target-based wait
+    // sleeps the whole jump in the next frame and turns one slow frame into
+    // two. Cap the wait to one guest frame period release-to-release; the jump
+    // stays a clock offset, and only a sustained slow period (two frames in a
+    // row over 1.5 periods) widens the cap to two periods.
+    static const bool smooth_pacing = [] {
+        const char *value = std::getenv("PSPRECOMP_LIMIT_SMOOTH_PACING");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    const auto expected_frame_period_us = [&]() -> std::uint64_t {
+        const std::uint32_t rate = configured_game_frame_rate();
+        const std::uint64_t refresh = virtual_display_refresh_hz();
+        if (rate == 0u || rate > refresh) return virtual_vblank_period_us();
+        return (virtual_vblank_period_us() * refresh + rate / 2u) / rate;
+    };
+    if (revision != graphics_clock_revision) {
+        anchored = false;
+        revision = graphics_clock_revision;
+        smooth_period_us = 0u;
+        previous_slow_frame = false;
+    }
     if (!anchored) {
         anchored = true;
         wall_anchor = std::chrono::steady_clock::now();
+        last_release = wall_anchor;
         guest_anchor = virtual_time_us;
+        last_guest_us = virtual_time_us;
+        smooth_period_us = expected_frame_period_us();
+        previous_slow_frame = false;
         return;
     }
+    if (smooth_pacing) {
+        const std::uint64_t period = expected_frame_period_us();
+        const std::uint64_t frame_guest_us = virtual_time_us - last_guest_us;
+        last_guest_us = virtual_time_us;
+        const bool slow_frame = frame_guest_us > period * 3u / 2u;
+        if (slow_frame && previous_slow_frame) smooth_period_us = period * 2u;
+        else if (!slow_frame) smooth_period_us = period;
+        previous_slow_frame = slow_frame;
+    }
 
-    const auto target = wall_anchor + std::chrono::microseconds(virtual_time_us - guest_anchor);
+    const auto guest_target_us = virtual_time_us - guest_anchor;
+    const auto target = wall_anchor + std::chrono::microseconds(guest_target_us);
     const auto now = std::chrono::steady_clock::now();
+    const bool measure = frame_time_diag_enabled();
+    if (measure) {
+        frame_time_stats.limiter.sampled = true;
+        if (guest_clock_diag_enabled) {
+            frame_time_stats.limiter.guest_target_us = guest_target_us;
+            frame_time_stats.limiter.elapsed_since_anchor = now - wall_anchor;
+        }
+    }
     if (now >= target) {
+        if (measure) frame_time_stats.limiter.already_late += now - target;
         // The selected rate is a ceiling, not a promise that this renderer can
         // finish inside the budget. When it misses, advance guest time by the
         // wall-clock deficit so the game runs at NORMAL SPEED at whatever FPS
@@ -4396,17 +4975,53 @@ void limit_frame_rate() {
             now - target).count();
         if (behind > 0) {
             const std::uint64_t cap = virtual_vblank_period_us() * 4u;
-            virtual_time_us += std::min(static_cast<std::uint64_t>(behind), cap);
+            const auto correction = std::min(static_cast<std::uint64_t>(behind), cap);
+            virtual_time_us += correction;
+            if (guest_clock_diag_enabled) guest_clock_frame_stats.late_us += correction;
         }
         wall_anchor = now;
         guest_anchor = virtual_time_us;
+        last_release = now;
         return;
+    }
+    // Try limiting a long sleep caused by guest dispatch bursts. Keep the
+    // original clock anchor and lateness correction, and change only this wait.
+    auto sleep_target = target;
+    if (limit_vblank_lead && configured_game_frame_rate() == 60u) {
+        const auto lead = std::chrono::microseconds(virtual_vblank_period_us() + 1500u);
+        constexpr auto max_ahead_of_guest_target = std::chrono::milliseconds(8);
+        sleep_target = std::max(target - max_ahead_of_guest_target, std::min(target, last_release + lead));
+        if (measure) frame_time_stats.limiter.clipped_lead += target - sleep_target;
+    }
+    if (smooth_pacing && smooth_period_us != 0u) {
+        const auto smooth_target = last_release + std::chrono::microseconds(smooth_period_us);
+        if (smooth_target < sleep_target) {
+            sleep_target = std::max(now, smooth_target);
+            if (measure) frame_time_stats.limiter.clipped_lead += target - sleep_target;
+        }
     }
     // Sleep the bulk, spin the tail: a plain sleep_until overshoots by up to a
     // scheduler tick, which at 60 Hz is most of a frame.
-    constexpr auto spin_margin = std::chrono::microseconds(1500);
-    if (target - now > spin_margin) std::this_thread::sleep_until(target - spin_margin);
-    while (std::chrono::steady_clock::now() < target) std::this_thread::yield();
+    static const auto spin_margin = [] {
+        const char *value = std::getenv("PSPRECOMP_QA_LIMITER_SPIN_1200");
+        return std::chrono::microseconds(value && std::strcmp(value, "1") == 0 ? 1200 : 1500);
+    }();
+    if (sleep_target - now > spin_margin) {
+        const auto wake_deadline = sleep_target - spin_margin;
+        const bool fallback = sleep_until_frame_deadline(wake_deadline);
+        if (measure) {
+            auto &limiter = frame_time_stats.limiter;
+            limiter.requested_wait += wake_deadline - now;
+            limiter.wake_lateness += std::max(std::chrono::steady_clock::duration::zero(),
+                                              std::chrono::steady_clock::now() - wake_deadline);
+            limiter.fallback_sleeps += fallback;
+        }
+    }
+    auto finish = std::chrono::steady_clock::now();
+    for (; finish < sleep_target; finish = std::chrono::steady_clock::now()) std::this_thread::yield();
+    last_release = sleep_target;
+    if (measure)
+        frame_time_stats.limiter.finish_lateness += std::max(std::chrono::steady_clock::duration::zero(), finish - target);
 }
 
 bool execute_ge_list(psprecomp::Runtime &runtime, GeListRecord &list,
@@ -4422,10 +5037,22 @@ bool execute_ge_list(psprecomp::Runtime &runtime, GeListRecord &list,
     struct GeTimeGuard {
         bool active;
         std::chrono::steady_clock::time_point entry;
+#ifdef _WIN32
+        std::optional<std::uint64_t> entry_cycles = active ? current_thread_cpu_cycles() : std::nullopt;
+#endif
         ~GeTimeGuard() {
             if (!active) return;
             frame_time_stats.ge_time += std::chrono::steady_clock::now() - entry;
             ++frame_time_stats.ge_calls;
+#ifdef _WIN32
+            if (entry_cycles) {
+                const auto end_cycles = current_thread_cpu_cycles();
+                if (end_cycles && *end_cycles >= *entry_cycles) {
+                    frame_time_stats.ge_thread_cpu_cycles += *end_cycles - *entry_cycles;
+                    ++frame_time_stats.ge_thread_cpu_cycle_samples;
+                }
+            }
+#endif
         }
     } ge_time_guard{time_ge, ge_entry_time};
 
@@ -4620,8 +5247,10 @@ bool execute_ge_list(psprecomp::Runtime &runtime, GeListRecord &list,
             if (prim == 3u && total_count != 0u && (total_count % 3u) == 0u) {
                 std::uint32_t cursor = next_pc;
                 while (total_count < 0xFFFFu) {
+                    // An advanced stall publishes guest commands written after
+                    // the outer loop loaded its stall snapshot.
                     const std::uint32_t merge_stall = async_stall != nullptr
-                        ? async_stall->load(std::memory_order_relaxed) : list.stall;
+                        ? async_stall->load(std::memory_order_acquire) : list.stall;
                     if (merge_stall != 0u && cursor == merge_stall) break;
                     std::uint32_t next_op{};
                     if (!fetch_ge_command(cursor, next_op)) break;
@@ -4959,10 +5588,19 @@ void ge_async_worker_main() {
         }
 
         std::vector<GuestCallbackInvocation> callbacks;
-        const bool ok = execute_ge_list(*runtime, local, callbacks, task.stall.get());
-
-        {
+        for (;;) {
+            const bool ok = execute_ge_list(*runtime, local, callbacks, task.stall.get());
             std::lock_guard lock(ge_async.mutex);
+            // A stall update can arrive after the worker stops at the old
+            // address but before it publishes Stalled. The producer still
+            // sees a running list in that window, so it won't queue a resume.
+            if (ok && local.state == GeListState::Stalled) {
+                const auto stall = task.stall->load(std::memory_order_acquire);
+                if (stall != local.stall) {
+                    local.stall = stall;
+                    continue;
+                }
+            }
             const auto found = ge_list_table.lists.find(task.id);
             if (found != ge_list_table.lists.end()) found->second = std::move(local);
             ge_async.live_stalls.erase(task.id);
@@ -4976,6 +5614,7 @@ void ge_async_worker_main() {
                 ge_async.fatal_reason = "Asynchronous GE display-list execution failed";
                 ge_async.fatal.store(true, std::memory_order_release);
             }
+            break;
         }
         ge_async.cv.notify_all();
     }
@@ -5443,7 +6082,8 @@ void dump_event_stall_state(const EventFlagRecord &flag, std::int32_t flag_uid,
         std::cerr << "[event-stall-io] worker=" << worker_uid
                   << " handoff_uid=" << barrier.handoff_uid
                   << " handoff_pc=" << psprecomp::hex32(barrier.handoff_pc)
-                  << " release_pc=" << psprecomp::hex32(barrier.release_pc)
+                  << " release_pc=" << psprecomp::hex32(barrier.release.pc)
+                  << " request=" << psprecomp::hex32(barrier.release.request)
                   << " observed=" << barrier.observed_dispatches << "\n";
     }
     for (const auto &[uid, item] : event_flag_table.flags) {
@@ -5604,10 +6244,8 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                         for(unsigned i=0;i<3;++i) {
                             put(cam+0x80u+4*i,basis.forward[i]);put(cam+0xD0u+4*i,basis.up[i]);
                         }
-                        if(const char *hour=std::getenv("PSPRECOMP_TEST_WORLD_HOUR")) {
-                            char *end=nullptr;const auto value=std::strtoul(hour,&end,10);
-                            if(end!=hour && *end=='\0' && value<24)rt.memory().store8(ctx.gpr[28]+7648u,value);
-                        }
+                        apply_test_world_hour(rt.memory(), display_vblank_index,
+                                              kUsGameClockHoursAddress, 2800u);
                     }
                 }
             }
@@ -5673,6 +6311,8 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     runtime.cpu().set_gpr(29, module_thread.kernel_context);
     thread_table.threads.emplace(0, std::move(module_thread));
     virtual_time_us = 0u;
+    pal_realtime_gameplay = false;
+    guest_clock_frame_stats = {};
     reset_graphics_clock();
     scheduler_idle_time = {};
     volatile_memory_locked = false;
@@ -5701,6 +6341,8 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     async_return_frames.clear();
     display_state = DisplayState{};
     display_vblank_index = 0u;
+    display_movie_aspect_locked = false;
+    display_movie_mode_start = 0u;
     frame_time_stats = FrameTimeStats{};
     gpu_timing_census = GpuTimingCensus{};
     realtime_speed_stats = RealtimeSpeedStats{};
@@ -5715,8 +6357,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     psprecomp::set_runtime_post_import_hook(&vcs_post_import_hook);
     // Pre-dispatch and chained-call hooks are diagnostic-only. Do not put them
     // on the gameplay hot path unless their trace was explicitly requested.
-    // The post-dispatch hook stays installed because it also performs
-    // deferred-I/O handoff and the frozen-clock safety guard.
+    // The post-dispatch hook also tracks deferred I/O and the frozen-clock guard.
     psprecomp::set_runtime_pre_dispatch_hook(
         dispatch_collision_diagnostics_enabled() ? &vcs_pre_dispatch_hook : nullptr);
     refresh_vcs_post_dispatch_hook();
@@ -6153,8 +6794,139 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             set_success(ctx);
         });
 
+    const auto &boot_memory = runtime.memory();
+    const bool european_frame_clock = boot_memory.contains(0x08A07470u, 20u) &&
+        boot_memory.load32(0x08A07470u) == 0x27A60010u &&
+        boot_memory.load32(0x08A0747Cu) == 0x0E2DCE07u &&
+        runtime.has_function(0x08A07484u);
+    project2dfx_set_game_clock_address(european_frame_clock
+        ? kEuGameClockHoursAddress : kUsGameClockHoursAddress);
+#ifdef _WIN32
+    if (european_frame_clock) {
+        constexpr std::uint32_t draw_map_legend = 0x0897E2B4u;
+        constexpr std::uint32_t draw_map_options = 0x0897E918u;
+        if (runtime.has_function(draw_map_legend) && runtime.has_function(draw_map_options)) {
+            original_pause_map_legend = runtime.replace_function(draw_map_legend,
+                &eu_pause_map_legend, "pc_pause_map_legend");
+            original_pause_map_options = runtime.replace_function(draw_map_options,
+                &eu_pause_map_options, "pc_pause_map_options");
+        }
+        native_pause_map = {};
+        native_pause_map_drawn = false;
+    }
+#endif
+    std::error_code custom_tracks_error;
+    const bool scan_custom_tracks = european_frame_clock &&
+        std::filesystem::is_directory(savedata_root(runtime) / kEuCustomTracksFolder, custom_tracks_error);
+    pal_saved_audio.reset();
     runtime.register_hle("ThreadManForUser", 0xE1619D7Cu,
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+        [european_frame_clock, scan_custom_tracks, scan_pending = scan_custom_tracks]
+        (psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) mutable {
+            if (european_frame_clock && ctx.gpr[31] == 0x08A07484u) {
+                start_pal_gameplay_clock(rt);
+                fps_game_frame_completed();
+                patches::advance_weapon_timing(rt, ctx.gpr[28]);
+                if (scan_pending && memory_stick_fat_state == 1u) {
+                    constexpr std::uint32_t prepare_scan = 0x088B5A54u;
+                    constexpr std::uint32_t scan = 0x088B5D90u;
+                    const auto manager = rt.memory().load32(ctx.gpr[28] + 5928u);
+                    if (manager >= rt.memory().kPhysicalBase && rt.memory().contains(manager, 44u) &&
+                        rt.has_function(prepare_scan) && rt.has_function(scan)) {
+                        // Same pair as the PAL save setup. The scan can import PSP file I/O.
+                        auto &callbacks = pending_guest_callbacks[thread_table.current_uid];
+                        callbacks.push_back({prepare_scan, manager, 0u, 0u});
+                        callbacks.push_back({scan, manager, 0u, 0u});
+                        scan_pending = false;
+                    }
+                }
+                // The first frames after a load can initialize the radio again.
+                // Wait for the world and the Memory Stick playlist to be ready.
+                if (pal_saved_audio && (savedata_utility.status == UtilityStatus::None ||
+                                        savedata_utility.status == UtilityStatus::Finished) &&
+                    ++pal_saved_audio->gameplay_frames >= 60u) {
+                    const bool stick_ready = memory_stick_fat_state == 1u;
+                    const auto current = read_legacy_pause_settings(rt.memory(), ctx.gpr[28], stick_ready);
+                    if (pal_saved_audio->custom_tracks && !scan_custom_tracks) {
+                        pal_saved_audio.reset();
+                    } else if (current && (!pal_saved_audio->custom_tracks || current->custom_tracks_available)) {
+                        auto restored = *current;
+                        restored.radio_station = pal_saved_audio->station;
+                        restored.custom_tracks = pal_saved_audio->custom_tracks;
+                        if (const auto calls = legacy_audio_calls(rt.memory(), ctx.gpr[28], *current, restored,
+                                                                  stick_ready)) {
+                            if (calls->front().function != 0u && std::getenv("PSPRECOMP_SAVEDATA_DIAG") != nullptr) {
+                                std::cerr << "[savedata] PAL audio restore queued station=" << restored.radio_station
+                                          << " custom_tracks=" << restored.custom_tracks << '\n';
+                            }
+                            for (const auto &call : *calls) {
+                                if (call.function != 0u)
+                                    pending_guest_callbacks[thread_table.current_uid].push_back(
+                                        {call.function, call.a0, call.a1, call.a2});
+                            }
+                            pal_saved_audio.reset();
+                        }
+                    }
+                }
+                static const char *test_pose = std::getenv("PSPRECOMP_TEST_WORLD_POSE");
+                static const auto test_start = parse_environment_u64("PSPRECOMP_TEST_WORLD_START_VBLANK", 2800u);
+                static const auto test_pose_interval =
+                    parse_environment_u64("PSPRECOMP_TEST_WORLD_POSE_INTERVAL");
+                static auto next_pose_vblank = test_start;
+                static bool test_positioned = false;
+                apply_test_world_hour(rt.memory(), display_vblank_index,
+                                      kEuGameClockHoursAddress, test_start);
+                // The EU player lookup uses gp+7832 and 352-byte records at
+                // 0x08BDE870.
+                // Diagnostic positions are separated by ';' when an interval is set.
+                if (test_pose && display_vblank_index >= next_pose_vblank &&
+                    std::getenv("PSPRECOMP_TEST_WORLD_CAMERA_ONLY") == nullptr) {
+                    const auto index = rt.memory().load8(ctx.gpr[28] + 7832u);
+                    const auto player = rt.memory().load32(0x08BDE870u + 352u * index);
+                    std::array<float, 3> position{};
+                    int pose_length = 0;
+                    if (index < 2u && player >= 0x08800000u && rt.memory().contains(player, 0x3Cu) &&
+                        std::sscanf(test_pose, "%f,%f,%f%n", &position[0], &position[1], &position[2], &pose_length) == 3 &&
+                        std::ranges::all_of(position, [](float value) { return std::isfinite(value); })) {
+                        for (unsigned axis = 0; axis < position.size(); ++axis)
+                            rt.memory().store32(player + 0x30u + 4u * axis, std::bit_cast<std::uint32_t>(position[axis]));
+                        test_positioned = true;
+                        if (test_pose_interval != 0u && test_pose[pose_length] == ';') {
+                            test_pose += pose_length + 1;
+                            next_pose_vblank = display_vblank_index + test_pose_interval;
+                        } else {
+                            test_pose = nullptr;
+                        }
+                    }
+                }
+                static const bool test_parked = std::getenv("PSPRECOMP_TEST_PARKED_SPAWNS") != nullptr;
+                if (test_parked && test_positioned) {
+                    // ULES-00502 parked generators are 48-byte records. The
+                    // guest clears the vehicle handle at offset 40 to -1.
+                    constexpr std::uint32_t kParkedGenerators = 0x08E80DE0u;
+                    constexpr unsigned kParkedLimit = 195u;
+                    static std::array<std::uint32_t, kParkedLimit> last_handles = [] {
+                        std::array<std::uint32_t, kParkedLimit> handles{};
+                        handles.fill(UINT32_MAX);
+                        return handles;
+                    }();
+                    static std::uint64_t sampled_vblank = UINT64_MAX;
+                    if (sampled_vblank != display_vblank_index) {
+                        sampled_vblank = display_vblank_index;
+                        const auto count = rt.memory().load32(ctx.gpr[28] + 10380u);
+                        for (unsigned i = 0; i < std::min(count, kParkedLimit); ++i) {
+                            const auto record = kParkedGenerators + i * 48u;
+                            const auto active = rt.memory().load32(record + 40u);
+                            if (active == last_handles[i]) continue;
+                            last_handles[i] = active;
+                            const auto x = std::bit_cast<float>(rt.memory().load32(record + 4u));
+                            const auto y = std::bit_cast<float>(rt.memory().load32(record + 8u));
+                            std::fprintf(stderr, "[parked-generator] vblank=%llu slot=%u model=%u handle=%08x x=%.2f y=%.2f\n",
+                                static_cast<unsigned long long>(display_vblank_index), i,
+                                rt.memory().load32(record), active, x, y);
+                        }
+                    }
+                }
+            }
             const std::uint64_t ticks = static_cast<std::uint64_t>(ctx.gpr[4]) |
                 (static_cast<std::uint64_t>(ctx.gpr[5]) << 32u);
             if (rt.memory().contains(ctx.gpr[6], 4u))
@@ -6307,7 +7079,10 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             // hardware. Without this, a busy polling thread can freeze virtual
             // time forever and starve delayed video/audio workers.
             if (realtime_graphics_clock()) update_uncapped_clock();
-            else virtual_time_us += 25u;
+            else {
+                virtual_time_us += 25u;
+                if (guest_clock_diag_enabled) guest_clock_frame_stats.poll_us += 25u;
+            }
             promote_expired_delays();
 
             auto pending = std::find_if(callback_table.callbacks.begin(), callback_table.callbacks.end(),
@@ -6824,7 +7599,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             set_success(ctx);
         });
 
-    auto write_controller_samples = [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx, bool negative) {
+    auto write_controller_samples = [european_frame_clock](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx, bool negative) {
         const std::uint32_t destination = ctx.gpr[4];
         const std::uint32_t count = ctx.gpr[5];
         constexpr std::uint32_t sample_size = 16u;
@@ -6835,6 +7610,21 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
         if (count > 64u || !rt.memory().contains(destination, static_cast<std::size_t>(count) * sample_size)) {
             ctx.set_gpr(2, 0x80000103u);
             return;
+        }
+        if (european_frame_clock) {
+            const auto &memory = rt.memory();
+            const auto index = memory.load8(ctx.gpr[28] + 7832u);
+            const auto player = memory.load32(0x08BDE870u + 352u * index);
+            bool in_vehicle = false;
+            if (index < 2u && player >= 0x08800000u && memory.contains(player, 2232u) &&
+                memory.load32(player + 1152u) != 0u) {
+                // Same occupancy predicate used by the game's FindPlayerVehicle.
+                auto probe = ctx;
+                probe.set_gpr(4, player);
+                probe.set_gpr(31, 0u);
+                in_vehicle = rt.invoke_isolated_aot(0x08910B38u, probe) && probe.pc == 0u && probe.gpr[2] != 0u;
+            }
+            vcs_set_player_vehicle_context(in_vehicle);
         }
         for (std::uint32_t index = 0u; index < count; ++index) {
             const std::uint32_t sample = destination + index * sample_size;
@@ -7278,7 +8068,10 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             const std::uint64_t phase = virtual_time_us % period;
             ctx.set_gpr(2, phase < blank ? 1u : 0u);
         });
-    auto wait_vblank = [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+    auto wait_vblank = [european_frame_clock](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+        const bool measure_frame = frame_time_diag_enabled();
+        const auto vblank_entry = measure_frame ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
         // The display consumes the completed GE frame.  This is a real PSP
         // visibility boundary: allow guest/GE overlap during the frame, then
         // wait only here before framebuffer presentation and vblank callbacks.
@@ -7287,10 +8080,21 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
         if (graphics_clock_frame_rate != configured_game_frame_rate()) reset_graphics_clock();
         ++display_vblank_index;
         update_uncapped_clock();
-        vcs::audio_output_advance(virtual_time_us);
+        const auto audio_entry = measure_frame ? std::chrono::steady_clock::now() : vblank_entry;
+        vcs::AudioAdvanceTiming audio_timing;
+        vcs::audio_output_advance(virtual_time_us, measure_frame ? &audio_timing : nullptr);
+        const auto audio_end = measure_frame ? std::chrono::steady_clock::now() : audio_entry;
         report_realtime_speed_if_requested();
-        if (frame_time_diag_enabled()) {
+        if (measure_frame) {
             const auto now = std::chrono::steady_clock::now();
+#ifdef _WIN32
+            const auto thread_cpu_ticks = frame_thread_cpu_ticks();
+            const auto thread_cpu_cycles = current_thread_cpu_cycles();
+            if (!frame_time_stats.started && frame_cpu_diag_enabled()) {
+                std::fprintf(stderr, "[frame-time-thread] tid=%lu\n",
+                             static_cast<unsigned long>(GetCurrentThreadId()));
+            }
+#endif
             if (frame_time_stats.started) {
                 const auto frame = now - frame_time_stats.last_vblank;
                 const auto frame_us = std::chrono::duration_cast<std::chrono::microseconds>(frame).count();
@@ -7315,11 +8119,26 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                     : ge_us + present_us + io_us;
                 std::ostringstream frame_line;
                 frame_line << "[frame-time] vblank=" << display_vblank_index
+                           << " timestamp_us=" << std::chrono::duration_cast<std::chrono::microseconds>(
+                                  now.time_since_epoch()).count()
                            << " frame_us=" << frame_us
+                           << " vblank_entry_us=" << std::chrono::duration_cast<std::chrono::microseconds>(
+                               now - vblank_entry).count()
+                           << " audio_advance_us=" << std::chrono::duration_cast<std::chrono::microseconds>(
+                               audio_end - audio_entry).count()
+                           << " audio_mutex_us=" << audio_timing.mutex_wait_ns / 1000u
+                           << " audio_backend_us=" << audio_timing.backend_ns / 1000u
+                           << " audio_backend_calls=" << audio_timing.backend_calls
                            << " ge_us=" << ge_us
                            << " ge_async_wait_us=" << ge_async_wait_us
                            << " present_us=" << present_us
+                           << " pre_present_us=" << std::chrono::duration_cast<std::chrono::microseconds>(
+                               frame_time_stats.pre_present_time).count()
+                           << " gpu_finish_us=" << std::chrono::duration_cast<std::chrono::microseconds>(frame_time_stats.gpu_finish_time).count()
+                           << " window_path_us=" << std::chrono::duration_cast<std::chrono::microseconds>(frame_time_stats.window_path_time).count()
                            << " pacing_us=" << std::chrono::duration_cast<std::chrono::microseconds>(frame_time_stats.pacing_time).count()
+                           << " frame_diagnostics_us=" << std::chrono::duration_cast<std::chrono::microseconds>(
+                               frame_time_stats.diagnostics_time).count()
                            << " scheduler_idle_us=" << std::chrono::duration_cast<std::chrono::microseconds>(scheduler_idle_time).count()
                            << " io_us=" << io_us
                            << " cpu_us=" << (ge_async_running()
@@ -7329,7 +8148,57 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                            << (frame_us > accounted_non_guest ? frame_us - accounted_non_guest : 0)
                            << " guest_us=" << (virtual_time_us - frame_time_stats.last_guest_time)
                            << " ge_calls=" << frame_time_stats.ge_calls
-                           << " fps=" << (frame_us > 0 ? 1000000 / frame_us : 0) << "\n";
+                           << (disc_read_diag_enabled()
+                               ? (std::ostringstream{} << " disc_reads=" << disc_read_stats.mapped_read_calls
+                                  << " disc_sector_range="
+                                  << (disc_read_stats.first_sector == UINT64_MAX ? 0 : disc_read_stats.first_sector)
+                                  << "-" << disc_read_stats.last_sector
+                                  << " disc_file=\"" << disc_read_stats.last_path << "\"").str()
+                               : std::string{});
+                bool measure_fps = true;
+                if (guest_clock_diag_enabled && vcs_configuration().rendering.backend == RenderingBackend::DirectX12) {
+                    const auto &render = vcs_configuration().rendering;
+                    measure_fps = !render.frame_generation && render.dlss == DlssQuality::Off &&
+                        render.fsr1 == Fsr1Quality::Off && render.fsr_temporal == Fsr1Quality::Off;
+                    frame_line << " native_render=" << (measure_fps ? 1 : 0);
+                    if (pal_realtime_gameplay) {
+                        if (const auto ms = patches::pal_game_time_ms(rt.memory(), ctx.gpr[28]))
+                            frame_line << " pal_game_ms=" << *ms;
+                    }
+                }
+                if (measure_fps) frame_line << " fps=" << (frame_us > 0 ? 1000000 / frame_us : 0);
+#ifdef _WIN32
+                const auto previous_cpu_ticks = frame_time_stats.last_thread_cpu_ticks;
+                if (thread_cpu_ticks && previous_cpu_ticks && *thread_cpu_ticks >= *previous_cpu_ticks)
+                    frame_line << " vblank_thread_cpu_us=" << (*thread_cpu_ticks - *previous_cpu_ticks) / 10u;
+                const auto previous_cpu_cycles = frame_time_stats.last_thread_cpu_cycles;
+                if (thread_cpu_cycles && previous_cpu_cycles && *thread_cpu_cycles >= *previous_cpu_cycles)
+                    frame_line << " vblank_thread_cpu_cycles=" << (*thread_cpu_cycles - *previous_cpu_cycles);
+                if (frame_time_stats.ge_thread_cpu_cycle_samples != 0u &&
+                    frame_time_stats.ge_thread_cpu_cycle_samples == frame_time_stats.ge_calls)
+                    frame_line << " ge_thread_cpu_cycles=" << frame_time_stats.ge_thread_cpu_cycles;
+#endif
+                const auto &limiter = frame_time_stats.limiter;
+                if (guest_clock_diag_enabled) {
+                    frame_line << " guest_clock_idle_us=" << guest_clock_frame_stats.idle_us
+                               << " guest_clock_poll_us=" << guest_clock_frame_stats.poll_us
+                               << " guest_clock_starvation_us=" << guest_clock_frame_stats.starvation_us
+                               << " guest_clock_late_us=" << guest_clock_frame_stats.late_us;
+                }
+                if (limiter.sampled) {
+                    const auto us = [](auto d) { return std::chrono::duration_cast<std::chrono::microseconds>(d).count(); };
+                    frame_line << " limiter_wait_us=" << us(limiter.requested_wait)
+                               << " limiter_wake_us=" << us(limiter.wake_lateness)
+                               << " limiter_finish_us=" << us(limiter.finish_lateness)
+                               << " limiter_behind_us=" << us(limiter.already_late)
+                               << " limiter_clipped_lead_us=" << us(limiter.clipped_lead)
+                               << " limiter_fallbacks=" << limiter.fallback_sleeps;
+                    if (guest_clock_diag_enabled) {
+                        frame_line << " limiter_guest_target_us=" << limiter.guest_target_us
+                                   << " limiter_elapsed_since_anchor_us=" << us(limiter.elapsed_since_anchor);
+                    }
+                }
+                frame_line << "\n";
                 write_diag_line(frame_line);
                 // Splits ge_us into the per-fragment pixel loop and everything
                 // else, which is per-triangle geometry.  Says directly which of
@@ -7342,14 +8211,15 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                         return static_cast<std::int64_t>(ns / 1000u);
                     };
                     // geometry_us stays as it was (ge_us minus the pixel loop) so
-                    // older logs remain comparable; the named sub-phases below
-                    // account for it and their sum plus pixel_us should be close
-                    // to ge_us, the remainder being GE list interpretation.
+                    // older logs remain comparable. The old list_us residual
+                    // includes untimed work inside the primitive renderer.
                     const std::int64_t geometry_us = ge_us > pixel_us ? ge_us - pixel_us : 0;
                     const std::int64_t accounted = pixel_us + us(phases.draw_setup_ns) +
                         us(phases.texture_upload_ns) + us(phases.vertex_decode_ns) +
                         us(phases.gpu_stage_ns) + us(phases.triangle_prep_ns) +
                         us(phases.gpu_accumulate_ns);
+                    const std::int64_t primitive_us = us(phases.primitive_ns);
+                    const std::int64_t triangle_emit_us = us(phases.triangle_emit_ns);
                     std::ostringstream phase_line;
                     phase_line << "[ge-phase] vblank=" << display_vblank_index
                                << " ge_us=" << ge_us
@@ -7360,11 +8230,23 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                                << " verts=" << phases.vertices
                                << " setup_us=" << us(phases.draw_setup_ns)
                                << " texupload_us=" << us(phases.texture_upload_ns)
+                               << " texlookup_us=" << us(phases.texture_lookup_ns)
+                               << " texdecode_us=" << us(phases.texture_decode_ns)
+                               << " texsubmit_us=" << us(phases.texture_submit_ns)
                                << " vdecode_us=" << us(phases.vertex_decode_ns)
+                               << " model_index_us=" << us(phases.model_index_ns)
+                               << " model_vertex_us=" << us(phases.model_vertex_ns)
+                               << " legacy_vertex_us=" << us(phases.legacy_vertex_ns)
                                << " stage_us=" << us(phases.gpu_stage_ns)
                                << " triprep_us=" << us(phases.triangle_prep_ns)
                                << " accum_us=" << us(phases.gpu_accumulate_ns)
                                << " list_us=" << (ge_us > accounted ? ge_us - accounted : 0)
+                               << " primitive_us=" << primitive_us
+                               << " triangle_emit_us=" << triangle_emit_us
+                               << " primitive_other_us=" << std::max<std::int64_t>(0, primitive_us - accounted - triangle_emit_us)
+                               << " outside_primitive_us=" << std::max<std::int64_t>(0, ge_us - primitive_us)
+                               << " direct_tri_eligible=" << phases.direct_model_triangle_vertices_eligible
+                               << " direct_tri_selected=" << phases.direct_model_triangle_vertices_selected
                                << " ge_commands=" << ge_commands_this_vblank
                                << "\n";
                     write_diag_line(phase_line);
@@ -7379,11 +8261,14 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                             return now_value >= old_value ? now_value - old_value : 0u;
                         };
                         const auto ns_to_us = [](std::uint64_t ns) { return ns / 1000u; };
+                        const auto fence_calls = delta(current.perf_wait_for_frame_calls, previous.perf_wait_for_frame_calls);
+                        const auto readback_copy_ns = delta(current.perf_readback_copy_ns, previous.perf_readback_copy_ns);
+                        const auto image_alloc_ns = delta(current.perf_image_memory_allocate_ns, previous.perf_image_memory_allocate_ns);
                         std::ostringstream gpu_line;
                         gpu_line << "[gpu-time] vblank=" << display_vblank_index
                                  << " finish_calls=" << delta(current.perf_finish_frame_calls, previous.perf_finish_frame_calls)
                                  << " finish_us=" << ns_to_us(delta(current.perf_finish_frame_ns, previous.perf_finish_frame_ns))
-                                 << " fence_calls=" << delta(current.perf_wait_for_frame_calls, previous.perf_wait_for_frame_calls)
+                                 << " fence_calls=" << fence_calls
                                  << " fence_us=" << ns_to_us(delta(current.perf_wait_for_frame_ns, previous.perf_wait_for_frame_ns))
                                  << " flush_wait_calls=" << delta(current.perf_upload_flush_wait_calls, previous.perf_upload_flush_wait_calls)
                                  << " flush_wait_us=" << ns_to_us(delta(current.perf_upload_flush_wait_ns, previous.perf_upload_flush_wait_ns))
@@ -7397,12 +8282,52 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                                  << " tex_hits=" << delta(current.texture_cache_hits, previous.texture_cache_hits)
                                  << " tex_uploads=" << delta(current.decoded_texture_uploads, previous.decoded_texture_uploads)
                                  << " tex_evictions=" << delta(current.evicted_textures, previous.evicted_textures)
+                                 << " tex_resource_calls=" << delta(current.perf_texture_resource_calls, previous.perf_texture_resource_calls)
+                                 << " tex_resource_us=" << ns_to_us(delta(current.perf_texture_resource_ns, previous.perf_texture_resource_ns))
+                                 << " image_uploads=" << delta(current.texture_image_uploads, previous.texture_image_uploads)
+                                 << " image_upload_bytes=" << delta(current.texture_image_upload_bytes, previous.texture_image_upload_bytes)
                                  << " transfer_submits=" << delta(current.transfer_submissions, previous.transfer_submissions)
                                  << " game_draws=" << delta(current.game_draw_calls, previous.game_draw_calls)
                                  << " game_tris=" << delta(current.game_triangles, previous.game_triangles)
                                  << " swapchain=" << current.swapchain_active
-                                 << " direct_present=" << current.gpu_frame_presented_to_window
-                                 << "\n";
+                                 << " direct_present=" << current.gpu_frame_presented_to_window;
+                        if (current.active == GeGpuBackendKind::DirectX12) {
+                            gpu_line << " vertex_upload_bytes=" << delta(current.dx12_vertex_upload_bytes, previous.dx12_vertex_upload_bytes)
+                                     << " index_upload_bytes=" << delta(current.dx12_index_upload_bytes, previous.dx12_index_upload_bytes);
+                        }
+                        if (fence_calls && current.perf_wait_for_frame_source_vblank)
+                            gpu_line << " fence_source_vblank=" << current.perf_wait_for_frame_source_vblank;
+                        if (readback_copy_ns) {
+                            gpu_line << " readback_copy_us=" << ns_to_us(readback_copy_ns)
+                                     << " readback_source_vblank=" << current.game_frame_vblank;
+                        }
+                        if (current.active == GeGpuBackendKind::DirectX12) {
+                            gpu_line << " dx12_present_accepted=" << delta(
+                                            current.dx12_present_accepted, previous.dx12_present_accepted)
+                                     << " dx12_present_busy=" << delta(current.dx12_present_busy, previous.dx12_present_busy);
+                        }
+                        if (current.active == GeGpuBackendKind::Vulkan) {
+                            gpu_line << " image_memory_allocate_us=" << ns_to_us(image_alloc_ns)
+                                     << " vulkan_cache_prune_us=" << ns_to_us(delta(
+                                            current.perf_vulkan_cache_prune_ns, previous.perf_vulkan_cache_prune_ns))
+                                     << " vulkan_inflight_release_us=" << ns_to_us(delta(
+                                            current.perf_vulkan_inflight_release_ns, previous.perf_vulkan_inflight_release_ns))
+                                     << " vulkan_pending_texture_us=" << ns_to_us(delta(
+                                            current.perf_vulkan_pending_texture_ns, previous.perf_vulkan_pending_texture_ns))
+                                     << " vulkan_retired_texture_drain_us=" << ns_to_us(delta(
+                                            current.perf_vulkan_retired_texture_drain_ns,
+                                            previous.perf_vulkan_retired_texture_drain_ns))
+                                     << " vulkan_retired_textures=" << current.vulkan_retired_texture_count
+                                     << " vulkan_retired_texture_bytes=" << current.vulkan_retired_texture_bytes
+                                     << " vulkan_retired_texture_descriptors=" << current.vulkan_retired_texture_descriptors
+                                     << " vulkan_texture_object_reuses=" << delta(
+                                            current.vulkan_texture_object_reuses, previous.vulkan_texture_object_reuses)
+                                     << " vulkan_evicted_aliases=" << delta(
+                                            current.vulkan_evicted_texture_aliases, previous.vulkan_evicted_texture_aliases)
+                                     << " vulkan_evicted_last_refs=" << delta(
+                                            current.vulkan_evicted_last_image_refs, previous.vulkan_evicted_last_image_refs);
+                        }
+                        gpu_line << '\n';
                         write_diag_line(gpu_line);
                     }
                     gpu_timing_census.previous = current;
@@ -7411,14 +8336,34 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             }
             frame_time_stats.started = true;
             frame_time_stats.last_vblank = now;
+#ifdef _WIN32
+            frame_time_stats.last_thread_cpu_ticks = thread_cpu_ticks;
+            frame_time_stats.last_thread_cpu_cycles = thread_cpu_cycles;
+            frame_time_stats.ge_thread_cpu_cycles = 0u;
+            frame_time_stats.ge_thread_cpu_cycle_samples = 0u;
+#endif
             frame_time_stats.last_guest_time = virtual_time_us;
             frame_time_stats.ge_time = std::chrono::steady_clock::duration{};
             frame_time_stats.present_time = std::chrono::steady_clock::duration{};
+            frame_time_stats.pre_present_time = {};
+            frame_time_stats.gpu_finish_time = {};
+            frame_time_stats.window_path_time = {};
             frame_time_stats.pacing_time = std::chrono::steady_clock::duration{};
+            frame_time_stats.limiter = {};
+            if (guest_clock_diag_enabled) guest_clock_frame_stats = {};
             scheduler_idle_time = {};
             io_host_time_this_vblank = std::chrono::steady_clock::duration{};
+            disc_read_stats.mapped_read_calls = 0u;
+            disc_read_stats.first_sector = UINT64_MAX;
+            disc_read_stats.last_sector = 0u;
+            disc_read_stats.last_path.clear();
             frame_time_stats.ge_calls = 0u;
+            // Reporting runs after the boundary timestamp. Its cost belongs
+            // to the interval that ends at the next boundary.
+            frame_time_stats.diagnostics_time = std::chrono::steady_clock::now() - now;
         }
+        const auto pre_present_entry = measure_frame ? std::chrono::steady_clock::now()
+                                                      : std::chrono::steady_clock::time_point{};
         const FramebufferDescription displayed{
             display_state.frame_buffer,
             display_state.width,
@@ -7434,19 +8379,25 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
         // A movie frame is a finished 480x272 picture with no more image at the
         // sides, so widening it can only stretch it. Present it black-barred at
         // its own shape instead; gameplay keeps the widescreen treatment.
-        display_window_set_aspect_lock(
+        const bool movie_frame =
             !movie_output_buffers.empty() &&
-            movie_output_buffers.count(normalize_ram_address(display_state.frame_buffer)) != 0u);
-        const auto present_entry = frame_time_diag_enabled()
-            ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            movie_output_buffers.count(normalize_ram_address(display_state.frame_buffer)) != 0u;
+        if (movie_frame != display_movie_aspect_locked) {
+            display_movie_aspect_locked = movie_frame;
+            display_movie_mode_start = display_vblank_index;
+        }
+        display_window_set_aspect_lock(movie_frame);
+        const bool measure_present = measure_frame;
+        const auto present_entry = measure_present ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (measure_present) frame_time_stats.pre_present_time = present_entry - pre_present_entry;
         fps_overlay_render_frame(display_state.frame_buffer);
+        const auto gpu_finish_entry = measure_present ? std::chrono::steady_clock::now() : present_entry;
         const bool gpu_frame_ready = ge_gpu_backend_finish_color_frame(display_vblank_index);
-        // VCS only fills the displayed framebuffer on every other vblank, so the
-        // GPU path produces a frame at half the vblank rate. Presenting the
-        // software framebuffer in between alternated two differently scaled
-        // images at 60 Hz, which reads as flicker. Hold the last GPU frame
-        // instead, and only hand the window back to software when the GPU has
-        // been silent for several vblanks (menus, videos, backend shutdown).
+        const auto window_entry = measure_present ? std::chrono::steady_clock::now() : present_entry;
+        // The game can skip a vblank even though the GPU is still presenting.
+        // Keep the image already in the window for these gaps. Copy a new image
+        // only when the backend delivered one, and fall back to the PSP frame
+        // only when GPU output has been absent for several vblanks.
         static std::uint64_t vblanks_since_gpu_frame = 0u;
         static bool holding_gpu_frame = false;
         if (gpu_frame_ready) {
@@ -7456,19 +8407,29 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             holding_gpu_frame = false;
         }
         bool presented_gpu_frame = false;
+        bool pause_pixels_ready = false;
         if (ge_gpu_backend_presents_directly()) {
             // The backend blitted straight into the swapchain. Dropped vblanks
             // simply leave the previous image on screen, which is the hold
             // behaviour for free, and mixing a GDI blit into the same window
             // would fight the presentation engine.
             presented_gpu_frame = true;
+            if (gpu_frame_ready) log_frame_cadence("present", "dx12-submit");
         } else if ((gpu_frame_ready || holding_gpu_frame) &&
                    (ge_gpu_backend_active() || gpu_color_preview_enabled())) {
             const GeGpuBackendReport gpu = ge_gpu_backend_report();
             const std::span<const std::byte> rgba = ge_gpu_backend_game_frame_rgba();
-            if (!rgba.empty()) {
-                display_window_present_rgba(rgba, gpu.offscreen_width, gpu.offscreen_height);
-                ge_gpu_backend_mark_window_presented();
+            if (gpu.active == GeGpuBackendKind::DirectX12 && gpu.game_frame_vblank < display_movie_mode_start) {
+                // A delayed GPU copy still belongs to the previous aspect mode.
+                holding_gpu_frame = false;
+            } else if (!rgba.empty()) {
+                if (gpu_frame_ready) {
+                    const auto midpoint = !movie_frame && vcs_configuration().rendering.frame_generation
+                        ? ge_gpu_backend_interpolated_frame_rgba() : std::span<const std::byte>{};
+                    display_window_present_rgba(rgba, gpu.frame_width(), gpu.frame_height(), midpoint);
+                    pause_pixels_ready = true;
+                    ge_gpu_backend_mark_window_presented();
+                }
                 presented_gpu_frame = true;
             }
         }
@@ -7504,13 +8465,81 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             gpu_has_presented = true;
             if (ge_gpu_backend_presents_directly()) ++swapchain_presents;
         }
+        if (measure_present) {
+            frame_time_stats.gpu_finish_time += window_entry - gpu_finish_entry;
+            frame_time_stats.window_path_time += std::chrono::steady_clock::now() - window_entry;
+        }
         if (gpu_frame_ready) dump_gpu_internal_frame_if_requested(display_vblank_index);
-        if (frame_time_diag_enabled())
+        if (measure_present)
             frame_time_stats.present_time += std::chrono::steady_clock::now() - present_entry;
         const bool test_settings_changed = apply_graphics_test_sequence(rt, display_vblank_index);
-        const bool panel_opened = display_window_graphics_panel([&](const GraphicsSettings &settings, std::string &error) {
-            return apply_live_graphics_settings(rt, settings, error);
-        });
+        GuestPauseView pause_view;
+        constexpr std::uint32_t european_pause_tab = 0x08BC94DCu;
+        if (european_frame_clock && rt.memory().contains(european_pause_tab, 5u)) {
+            // The European frontend clears the tab to 0xFF when leaving its
+            // menu. Use its state to navigate the existing live map/stats views.
+            pause_view.tab = rt.memory().load8(european_pause_tab);
+            pause_view.frontend_active = rt.memory().load8(european_pause_tab + 4u) == 1u;
+            pause_view.open = pause_view.tab < 8u && pause_view.frontend_active;
+            pause_view.available = true;
+            pause_view.content_ready = pause_pixels_ready;
+#ifdef _WIN32
+            pause_view.legacy = read_legacy_pause_settings(rt.memory(), ctx.gpr[28], memory_stick_fat_state == 1u);
+            pause_view.map_drawn = std::exchange(native_pause_map_drawn, false);
+            if (pause_view.map_drawn) pause_view.map = native_pause_map;
+#endif
+        }
+        std::array<LegacyAudioCall, 3> pending_audio_calls{};
+        bool pending_pad_refresh = false;
+        const auto thread_uid = thread_table.current_uid;
+        const bool panel_opened = display_window_graphics_panel([&](const GraphicsSettings &settings,
+                                                                    bool host_changed, std::string &error) {
+            const bool memory_stick_ready = memory_stick_fat_state == 1u;
+            const auto previous = settings.legacy ? read_legacy_pause_settings(rt.memory(), ctx.gpr[28],
+                                                                              memory_stick_ready) : std::nullopt;
+            const bool legacy_changed = previous != settings.legacy;
+            if (settings.legacy && !previous) {
+                error = "As opções do jogo não estão disponíveis nesta sessão.";
+                return false;
+            }
+            std::array<LegacyAudioCall, 3> audio_calls{};
+            const bool refresh_pad = settings.legacy && pause_view.legacy &&
+                pause_view.legacy->dpad_movement != settings.legacy->dpad_movement;
+            if (previous && settings.legacy) {
+                const auto calls = legacy_audio_calls(rt.memory(), ctx.gpr[28], *previous, *settings.legacy,
+                                                      memory_stick_ready);
+                if (!calls || std::ranges::any_of(*calls, [&](const LegacyAudioCall &call) {
+                        return call.function != 0u && (!thread_table.threads.contains(thread_uid) ||
+                                                       !rt.has_function(call.function));
+                    })) {
+                    error = "Não foi possível atualizar o áudio do jogo.";
+                    return false;
+                }
+                audio_calls = *calls;
+            }
+            if (refresh_pad && (!rt.has_function(legacy_pad_refresh) || !thread_table.threads.contains(thread_uid))) {
+                error = "Não foi possível atualizar o movimento do controle PSP.";
+                return false;
+            }
+            if (legacy_changed && !apply_legacy_pause_settings(rt.memory(), ctx.gpr[28], *settings.legacy)) {
+                error = "As opções do jogo não estão disponíveis nesta sessão.";
+                return false;
+            }
+            if (host_changed && !apply_live_graphics_settings(rt, settings, error)) {
+                if (legacy_changed) apply_legacy_pause_settings(rt.memory(), ctx.gpr[28], *previous);
+                return false;
+            }
+            // Apply can be used repeatedly before the guest resumes. Keep only the final callbacks.
+            pending_audio_calls = audio_calls;
+            if (audio_calls.front().function != 0u) pal_saved_audio.reset();
+            pending_pad_refresh = refresh_pad;
+            return true;
+        }, pause_view);
+        if (pending_pad_refresh) pending_guest_callbacks[thread_uid].push_back({legacy_pad_refresh, 0u, 0u, 0u});
+        for (const auto &call : pending_audio_calls) {
+            if (call.function != 0u)
+                pending_guest_callbacks[thread_uid].push_back({call.function, call.a0, call.a1, call.a2});
+        }
         if (panel_opened || test_settings_changed) {
             patches::update_mission_fps_patches(rt, ctx.gpr[28]);
             reset_graphics_clock();
@@ -7585,6 +8614,34 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     runtime.register_hle("sceDisplay", 0xB4F378FAu,
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { ctx.set_gpr(2, 1u); });
 
+    runtime.register_hle("sceUtility", 0xC629AF26u,
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { set_success(ctx); });
+    runtime.register_hle("sceUtility", 0xF7D8D092u,
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { set_success(ctx); });
+    runtime.register_hle("sceUtility", 0xA5DA2406u,
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t output = ctx.gpr[5];
+            if (!rt.memory().contains(output, 4u)) {
+                ctx.set_gpr(2, 0x80110004u);
+                return;
+            }
+            rt.memory().store32(output, ctx.gpr[4] == 0u ? 1u : 0u);
+            set_success(ctx);
+        });
+    runtime.register_hle("sceUtility", 0x34B78343u,
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const std::uint32_t output = ctx.gpr[5];
+            if (rt.memory().contains(output, 1u)) rt.memory().store8(output, 0u);
+            set_success(ctx);
+        });
+    runtime.register_hle("sceUtility", 0x45C18506u,
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { set_success(ctx); });
+    runtime.register_hle("sceUtility", 0x41E30674u,
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { set_success(ctx); });
+    runtime.register_hle("sceUtility", 0x2A2B3DE0u,
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { set_success(ctx); });
+    runtime.register_hle("sceUtility", 0xE49BFE92u,
+        [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) { set_success(ctx); });
     runtime.register_hle("sceUtility", 0x50C4CD57u,
         [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
             const std::uint32_t parameter = ctx.gpr[4];
@@ -7621,7 +8678,18 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             if (savedata_utility.status == UtilityStatus::Init) {
                 savedata_utility.status = UtilityStatus::Visible;
             } else if (savedata_utility.status == UtilityStatus::Visible && !savedata_utility.operation_complete) {
-                const std::uint32_t result = execute_savedata_operation(rt, savedata_utility.parameter_address);
+                const auto address = savedata_utility.parameter_address;
+                const auto mode = rt.memory().load32(address + kSavedataModeOffset);
+                std::uint32_t result;
+                try {
+                    result = execute_savedata_operation(rt, address);
+                } catch (const std::filesystem::filesystem_error &error) {
+                    runtime_log_error("savedata", error.what());
+                    result = mode == 1u || mode == 3u || mode == 5u ? 0x80110385u : 0x80110305u;
+                }
+                runtime_log_line("[savedata] mode=" + std::to_string(mode) + " slot=" +
+                    read_fixed_string(rt.memory(), address + kSavedataSaveNameOffset, 20u) +
+                    " result=" + psprecomp::hex32(result));
                 rt.memory().store32(savedata_utility.parameter_address + kUtilityCommonResultOffset, result);
                 savedata_utility.operation_complete = true;
                 savedata_utility.status = UtilityStatus::Quit;
@@ -7952,7 +9020,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             state.buffered_encoded_bytes = std::min(state.buffered_encoded_bytes, parsed.data_size);
             state.next_file_offset = std::min(read_size, parsed.file_size);
             state.write_offset = buffer_size == 0u ? 0u : read_size % buffer_size;
-            state.source_path = identify_atrac_source(header_bytes, parsed);
+            state.source_path = identify_atrac_source(header_bytes, parsed, buffer);
             if (std::getenv("PSPRECOMP_ATRAC_DIAG") != nullptr) {
                 std::cerr << "[atrac] set-halfway id=" << id
                           << " buffer=" << psprecomp::hex32(buffer)
@@ -9204,13 +10272,13 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             const std::uint32_t command = ctx.gpr[5];
             const std::uint32_t input = ctx.gpr[6];
             const std::uint32_t input_length = ctx.gpr[7];
-            const std::uint32_t output = rt.memory().contains(ctx.gpr[29] + 16u, 8u)
-                ? rt.memory().load32(ctx.gpr[29] + 16u) : 0u;
-            const std::uint32_t output_length = rt.memory().contains(ctx.gpr[29] + 20u, 4u)
-                ? rt.memory().load32(ctx.gpr[29] + 20u) : 0u;
+            // PSP EABI passes all six arguments in registers. The PAL memory
+            // stick check at 0x088B6F30 passes its state buffer in a4/a5.
+            const std::uint32_t output = ctx.gpr[8];
+            const std::uint32_t output_length = ctx.gpr[9];
 
             if (command == 0x02425823u && (device == "fatms0:" || device == "ms0:")) {
-                if (output == 0u || !rt.memory().contains(output, 4u)) {
+                if (output == 0u || output_length < 4u || !rt.memory().contains(output, 4u)) {
                     ctx.set_gpr(2, 0x80010016u);
                     return;
                 }
@@ -9299,7 +10367,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             const std::uint32_t mode = is_directory ? 0x1000u : 0x2000u;
             rt.memory().store32(dirent, mode);
             if (!is_directory) {
-                if (const auto *disc_file = register_virtual_disc_file(entry.path())) {
+                if (const auto *disc_file = register_virtual_disc_file(entry.path(), rt.game_root())) {
                     rt.memory().store32(dirent + 8u, static_cast<std::uint32_t>(disc_file->size));
                     rt.memory().store32(dirent + 12u, static_cast<std::uint32_t>(disc_file->size >> 32u));
                     rt.memory().store32(dirent + 0x40u, disc_file->start_sector);
@@ -9558,6 +10626,8 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                             if (stream) {
                                 const auto fd = file_table.next_fd++;
                                 file_table.files.emplace(fd, std::move(stream));
+                                if (is_eu_custom_track(rt, disc_file->native_path))
+                                    file_table.custom_tracks.emplace(fd, disc_file->native_path);
                                 if (std::getenv("PSPRECOMP_IO_DIAG") != nullptr) {
                                     std::cerr << "[io] raw UMD open lbn=" << raw_lbn
                                               << " size=" << raw_size
@@ -9609,12 +10679,21 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             }
             const auto fd = file_table.next_fd++;
             file_table.files.emplace(fd, std::move(stream));
+            if ((flags & 3u) == 1u && is_eu_custom_track(rt, native))
+                file_table.custom_tracks.emplace(fd, native);
             if (file_object_diag) {
                 std::cerr << "[fileobj-hle] open-ok fd=" << fd << " path=\"" << path
                           << "\" native=\"" << native.string()
                           << "\" flags=" << psprecomp::hex32(flags) << "\n";
             }
             ctx.set_gpr(2, static_cast<std::uint32_t>(fd));
+        });
+
+    runtime.register_hle("IoFileMgrForUser", 0x89AA9906u,
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            rt.invoke_import("IoFileMgrForUser", 0x109F50BCu, ctx);
+            const auto fd = static_cast<std::int32_t>(ctx.gpr[2]);
+            if (fd >= 0) file_table.async_results.emplace(fd, fd);
         });
 
     runtime.register_hle("IoFileMgrForUser", 0x27EB27B8u,
@@ -9728,6 +10807,8 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
     runtime.register_hle("IoFileMgrForUser", 0x810C4BC3u,
         [](psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
             const auto fd = static_cast<std::int32_t>(ctx.gpr[4]);
+            file_table.custom_tracks.erase(fd);
+            file_table.async_results.erase(fd);
             const bool closed = file_table.files.erase(fd) == 1u ||
                 file_table.synthetic_empty_files.erase(fd) == 1u ||
                 file_table.virtual_disc_handles.erase(fd) == 1u;
@@ -9736,8 +10817,8 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             ctx.set_gpr(2, closed ? 0u : 0x80010009u);
         });
 
-    runtime.register_hle("IoFileMgrForUser", 0x6A638D83u,
-        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+    const auto read_file = [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx,
+                              bool allow_io_handoff) {
             const auto fd = static_cast<std::int32_t>(ctx.gpr[4]);
             const std::uint32_t dst = ctx.gpr[5];
             const std::uint32_t size = ctx.gpr[6];
@@ -9748,11 +10829,12 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                     return;
                 }
                 std::uint32_t stream_request = 0u;
-                std::uint32_t release_pc_hint = 0u;
+                IoRelease release{};
                 if (thread_table.current_uid == 5 &&
                     rt.memory().contains(ctx.gpr[22] + 6916u, 4u)) {
                     stream_request = rt.memory().load32(ctx.gpr[22] + 6916u);
-                    release_pc_hint = uncommitted_world_stream_release_pc(rt, stream_request);
+                    release = uncommitted_world_stream_release(
+                        rt, stream_request, world_stream_manager_address(rt, ctx));
                 }
                 std::uint8_t *guest_destination = rt.memory().raw_pointer(dst, size);
                 if (guest_destination == nullptr) {
@@ -9764,7 +10846,8 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                                               : std::chrono::steady_clock::time_point{};
                 const std::size_t read = read_virtual_disc(
                     virtual_handle->second,
-                    std::span<std::uint8_t>(guest_destination, static_cast<std::size_t>(size)));
+                    std::span<std::uint8_t>(guest_destination, static_cast<std::size_t>(size)),
+                    display_vblank_index);
                 if (time_io) io_host_time_this_vblank += std::chrono::steady_clock::now() - io_entry;
                 static const bool io_diag = std::getenv("PSPRECOMP_IO_DIAG") != nullptr;
                 static const bool umd_stream_diag = std::getenv("PSPRECOMP_UMD_STREAM_DIAG") != nullptr;
@@ -9783,6 +10866,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                         if (stream_read_count <= 128u || remaining <= read || callback != 0u ||
                             stream_read_count % 4096u == 0u) {
                             std::cerr << "[umdstream] read#" << stream_read_count
+                                      << " vblank=" << display_vblank_index
                                       << " req=" << psprecomp::hex32(request)
                                       << " source=" << psprecomp::hex32(rt.memory().load32(request + 16u))
                                       << " offset=" << rt.memory().load32(request + 20u)
@@ -9791,7 +10875,7 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                                       << " callback=" << psprecomp::hex32(callback)
                                       << " asked=" << size << " got=" << read
                                       << " return_pc=" << psprecomp::hex32(ctx.gpr[31])
-                                      << " release_hint=" << psprecomp::hex32(release_pc_hint) << "\n";
+                                      << " release_hint=" << psprecomp::hex32(release.pc) << "\n";
                         }
                     }
                 }
@@ -9801,11 +10885,11 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
                 // Defer the worker until that exact translated return dispatch completes.
                 // This is independent of the optional execution-driven virtual clock, so
                 // PSPRECOMP_TIME_TICK_DISPATCHES=0 cannot strand the worker forever.
-                if (read != 0u) {
+                if (read != 0u && allow_io_handoff) {
                     (void)defer_current_thread_for_io_handoff(
-                        rt, ctx, static_cast<std::uint32_t>(read), release_pc_hint);
+                        rt, ctx, static_cast<std::uint32_t>(read), release);
                 } else {
-                    ctx.set_gpr(2, 0u);
+                    ctx.set_gpr(2, static_cast<std::uint32_t>(read));
                 }
                 return;
             }
@@ -9826,12 +10910,91 @@ void install_profile(psprecomp::Runtime &runtime, std::uint32_t user_arena_start
             const bool time_io = frame_time_diag_enabled();
             const auto io_entry = time_io ? std::chrono::steady_clock::now()
                                           : std::chrono::steady_clock::time_point{};
+            const auto track = file_table.custom_tracks.find(fd);
+            const bool track_header = track != file_table.custom_tracks.end() && it->second.tellg() == 0;
             it->second.read(reinterpret_cast<char *>(guest_destination),
                             static_cast<std::streamsize>(size));
             const auto read = static_cast<std::size_t>(it->second.gcount());
             if (time_io) io_host_time_this_vblank += std::chrono::steady_clock::now() - io_entry;
+            if (track_header && read >= 12u && std::memcmp(guest_destination, "RIFF", 4u) == 0 &&
+                std::memcmp(guest_destination + 8u, "WAVE", 4u) == 0) {
+                file_table.last_custom_track_read = track->second;
+                file_table.last_custom_track_buffer = ctx.gpr[5];
+            }
             ctx.set_gpr(2, static_cast<std::uint32_t>(read));
+    };
+
+    runtime.register_hle("IoFileMgrForUser", 0x6A638D83u,
+        [read_file](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            read_file(rt, ctx, true);
         });
+    runtime.register_hle("IoFileMgrForUser", 0xA0B5A7C2u,
+        [read_file](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const auto fd = static_cast<std::int32_t>(ctx.gpr[4]);
+            if (file_table.async_results.contains(fd)) {
+                ctx.set_gpr(2, 0x80020329u); // SCE_KERNEL_ERROR_ASYNC_BUSY
+                return;
+            }
+            // Host files complete inline. The guest receives the count only at WaitAsync.
+            read_file(rt, ctx, false);
+            const auto bytes_read = static_cast<std::int32_t>(ctx.gpr[2]);
+            if (bytes_read >= 0) {
+                file_table.async_results.emplace(fd, bytes_read);
+                set_success(ctx);
+            }
+        });
+    runtime.register_hle("IoFileMgrForUser", 0x71B19E77u,
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const auto fd = static_cast<std::int32_t>(ctx.gpr[4]);
+            if (file_table.async_results.contains(fd)) {
+                ctx.set_gpr(2, 0x80020329u);
+                return;
+            }
+            rt.invoke_import("IoFileMgrForUser", 0x27EB27B8u, ctx);
+            const auto result = (static_cast<std::uint64_t>(ctx.gpr[3]) << 32u) | ctx.gpr[2];
+            if (static_cast<std::int64_t>(result) >= 0) {
+                file_table.async_results.emplace(fd, static_cast<std::int64_t>(result));
+                set_success(ctx);
+            }
+        });
+    runtime.register_hle("IoFileMgrForUser", 0xFF5940B6u,
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const auto fd = static_cast<std::int32_t>(ctx.gpr[4]);
+            if (file_table.async_results.contains(fd)) {
+                ctx.set_gpr(2, 0x80020329u);
+                return;
+            }
+            rt.invoke_import("IoFileMgrForUser", 0x810C4BC3u, ctx);
+            if (ctx.gpr[2] == 0u) file_table.async_results.emplace(fd, 0);
+        });
+    const auto get_async_result =
+        [](psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
+            const auto fd = static_cast<std::int32_t>(ctx.gpr[4]);
+            const auto result = file_table.async_results.find(fd);
+            if (result == file_table.async_results.end()) {
+                const bool valid = file_table.files.contains(fd) ||
+                    file_table.synthetic_empty_files.contains(fd) ||
+                    file_table.virtual_disc_handles.contains(fd);
+                ctx.set_gpr(2, valid ? 0x8002032Au : 0x80020323u);
+                return;
+            }
+            const auto destination = ctx.gpr[5];
+            if (destination != 0u) {
+                if (!rt.memory().contains(destination, 8u)) {
+                    ctx.set_gpr(2, 0x8001000Eu);
+                    return;
+                }
+                const auto value = static_cast<std::uint64_t>(result->second);
+                rt.memory().store32(destination, static_cast<std::uint32_t>(value));
+                rt.memory().store32(destination + 4u, static_cast<std::uint32_t>(value >> 32u));
+            }
+            file_table.async_results.erase(result);
+            set_success(ctx);
+        };
+    // All recorded operations have already completed, so polling and waiting
+    // both collect the stored result immediately.
+    runtime.register_hle("IoFileMgrForUser", 0xE23EEC33u, get_async_result);
+    runtime.register_hle("IoFileMgrForUser", 0x3251EA56u, get_async_result);
 }
 
 
@@ -9845,15 +11008,18 @@ namespace {
 std::uint64_t starvation_tick_microseconds = 1u;
 
 void vcs_starvation_tick(psprecomp::Runtime &, psprecomp::AllegrexContext &ctx) {
-    if (realtime_graphics_clock()) update_uncapped_clock();
-    else virtual_time_us += starvation_tick_microseconds;
+    if (realtime_graphics_clock()) uncapped_clock.update(virtual_time_us);
+    else {
+        virtual_time_us += starvation_tick_microseconds;
+        if (guest_clock_diag_enabled) guest_clock_frame_stats.starvation_us += starvation_tick_microseconds;
+    }
     promote_expired_delays();
+    if (thread_table.continuations.empty()) return;
 
     const auto current = thread_table.threads.find(thread_table.current_uid);
     if (current == thread_table.threads.end() || current->second.state != ThreadState::Running) return;
     const auto best = best_ready_thread();
-    if (best == thread_table.continuations.end()) return;
-    if (thread_priority(best->uid) >= thread_priority(thread_table.current_uid)) return;
+    if (thread_priority(best->uid) >= current->second.priority) return;
 
     // Resume exactly here.  Unlike an HLE-boundary preemption the thread is not
     // inside a call, so ctx.pc -- not $ra -- is the continuation point.
@@ -9868,6 +11034,8 @@ void report_disc_read_stats() {
         disc_read_stats.bytes_from_files + disc_read_stats.bytes_zero_filled;
     if (total == 0u) return;
     std::cerr << "[disc-read-summary] from_files=" << disc_read_stats.bytes_from_files
+              << " memory_reads=" << disc_read_stats.memory_reads
+              << " memory_bytes=" << disc_read_stats.memory_bytes
               << " zero_filled=" << disc_read_stats.bytes_zero_filled
               << " zero_fill_events=" << disc_read_stats.zero_fill_events
               << " short_reads=" << disc_read_stats.short_reads
@@ -10429,7 +11597,7 @@ bool run_profile_self_tests(std::string &error) {
             require(deferred_io_resumes.contains(worker_uid) &&
                         deferred_io_resumes.at(worker_uid).handoff_uid == submitter_uid &&
                         deferred_io_resumes.at(worker_uid).handoff_pc == submitter_pc &&
-                        deferred_io_resumes.at(worker_uid).release_pc == submission_commit_pc,
+                        deferred_io_resumes.at(worker_uid).release.pc == submission_commit_pc,
                     "virtual UMD read armed the barrier for the wrong atomic submission boundary");
             require(io_handoff_release_pc(0x08956258u) == 0x08956280u,
                     "batched world-stream submission did not map to its atomic commit boundary");
@@ -10506,6 +11674,7 @@ bool run_profile_self_tests(std::string &error) {
             constexpr std::uint32_t allocator_unlock_pc = 0x08939C4Cu;
             constexpr std::uint32_t batch_commit_pc = 0x08956280u;
             constexpr std::uint32_t worker_return_pc = 0x0893A48Cu;
+            constexpr std::uint32_t worker_gp = 0x08830000u;
             constexpr std::uint32_t umd_manager = 0x08E8F000u;
             constexpr std::uint32_t request_pointer = 0x08E90C68u;
             constexpr std::uint32_t world_stream_manager = 0x08E91200u;
@@ -10530,6 +11699,7 @@ bool run_profile_self_tests(std::string &error) {
             psprecomp::set_runtime_thread_identity(worker_uid, "UmdStreamThread");
 
             file_table.virtual_disc_handles.emplace(fd, VirtualDiscHandle{0u, byte_count, 0u});
+            io_runtime.memory().store32(worker_gp + 5896u, world_stream_manager);
             io_runtime.memory().store32(umd_manager + 6916u, request_pointer);
             io_runtime.memory().store32(request_pointer + 16u, 0x08E8F708u);
             io_runtime.memory().store32(request_pointer + 20u, 997376u);
@@ -10539,14 +11709,20 @@ bool run_profile_self_tests(std::string &error) {
             io_runtime.memory().store32(active_slot, 0u);
             io_runtime.memory().store32(event_pattern_slot, 0x1u);
 
-            require(uncommitted_world_stream_release_pc(io_runtime, request_pointer) == batch_commit_pc,
+            require(uncommitted_world_stream_release(io_runtime, request_pointer, world_stream_manager).pc == batch_commit_pc,
                     "tiny batched request did not select the final world-stream commit");
             io_runtime.memory().store32(request_pointer + 48u, 0x08953990u);
-            require(uncommitted_world_stream_release_pc(io_runtime, request_pointer) == 0x08955EA4u,
+            require(uncommitted_world_stream_release(io_runtime, request_pointer, world_stream_manager).pc == 0x08955EA4u,
                     "tiny single request did not select the final world-stream commit");
+            io_runtime.memory().store32(request_pointer + 48u, 0x08953CC8u);
+            require(uncommitted_world_stream_release(io_runtime, request_pointer, world_stream_manager).pc == 0x089561DCu,
+                    "ULES00502 single request did not select its world-stream commit");
+            io_runtime.memory().store32(request_pointer + 48u, 0x08953D04u);
+            require(uncommitted_world_stream_release(io_runtime, request_pointer, world_stream_manager).pc == 0x089565B8u,
+                    "ULES00502 batched request did not select its world-stream commit");
             io_runtime.memory().store32(request_pointer + 48u, 0x089539CCu);
             io_runtime.memory().store32(active_slot, request_pointer);
-            require(uncommitted_world_stream_release_pc(io_runtime, request_pointer) == 0u,
+            require(uncommitted_world_stream_release(io_runtime, request_pointer, world_stream_manager).pc == 0u,
                     "already-published world-stream request was treated as uncommitted");
             io_runtime.memory().store32(active_slot, 0u);
 
@@ -10555,6 +11731,7 @@ bool run_profile_self_tests(std::string &error) {
             read_context.set_gpr(5u, destination);
             read_context.set_gpr(6u, byte_count);
             read_context.set_gpr(22u, umd_manager);
+            read_context.set_gpr(28u, worker_gp);
             read_context.set_gpr(31u, worker_return_pc);
             io_runtime.invoke_import("IoFileMgrForUser", 0x6A638D83u, read_context);
 
@@ -10563,7 +11740,7 @@ bool run_profile_self_tests(std::string &error) {
                     "tiny UMD read did not restore the allocator-side submitter");
             require(deferred_io_resumes.contains(worker_uid) &&
                         deferred_io_resumes.at(worker_uid).handoff_pc == allocator_unlock_pc &&
-                        deferred_io_resumes.at(worker_uid).release_pc == batch_commit_pc,
+                        deferred_io_resumes.at(worker_uid).release.pc == batch_commit_pc,
                     "tiny UMD read used the allocator unlock as its release boundary");
 
             // Neither the allocator unlock nor the eventual request-pointer store
@@ -10588,6 +11765,45 @@ bool run_profile_self_tests(std::string &error) {
                                         io_runtime.memory().load32(event_pattern_slot) | 0x1u);
             require(io_runtime.memory().load32(event_pattern_slot) == 0x5u,
                     "tiny request completion bit was lost after the final commit");
+
+            // PAL: an audio wakeup outranks the submitter during sceIoRead.
+            // The mixer can run first but will never publish a world request.
+            constexpr std::int32_t mixer_uid = 13;
+            constexpr std::uint32_t pal_commit = 0x089565B8u;
+            constexpr std::uint32_t pal_read_return = 0x0893A7C4u;
+            auto &mixer = thread_table.threads[mixer_uid];
+            mixer.name = "mix sound thread";
+            mixer.priority = 16u;
+            mixer.state = ThreadState::Delayed;
+            mixer.delay_until_us = virtual_time_us;
+            mixer.suspended_context.pc = 0x08AAC714u;
+            file_table.virtual_disc_handles.at(fd) = VirtualDiscHandle{0u, byte_count, 0u};
+            io_runtime.memory().store32(request_pointer + 48u, 0x08953D04u);
+            io_runtime.memory().store32(active_slot, 0u);
+            read_context.set_gpr(4u, static_cast<std::uint32_t>(fd));
+            read_context.set_gpr(5u, destination);
+            read_context.set_gpr(6u, byte_count);
+            read_context.set_gpr(22u, umd_manager);
+            read_context.set_gpr(28u, worker_gp);
+            read_context.set_gpr(31u, pal_read_return);
+            io_runtime.invoke_import("IoFileMgrForUser", 0x6A638D83u, read_context);
+            require(thread_table.current_uid == mixer_uid && deferred_io_resumes.contains(worker_uid),
+                    "PAL read did not hand off to the higher priority mixer");
+            vcs_post_dispatch_hook(io_runtime, read_context, 0x08AAC714u, mixer_uid);
+            require(deferred_io_resumes.contains(worker_uid), "audio dispatch released the UMD worker");
+            mixer.state = ThreadState::Sleeping;
+            require(activate_next_thread(read_context, "test-audio-wait") &&
+                        thread_table.current_uid == submitter_uid, "PAL submitter lost its place");
+            io_runtime.memory().store32(active_slot, request_pointer + 64u);
+            vcs_post_dispatch_hook(io_runtime, read_context, pal_commit, submitter_uid);
+            require(deferred_io_resumes.contains(worker_uid), "different PAL request released the worker");
+            io_runtime.memory().store32(active_slot, request_pointer);
+            vcs_post_dispatch_hook(io_runtime, read_context, 0x089565ACu, submitter_uid);
+            require(deferred_io_resumes.contains(worker_uid), "PAL event reset released the worker early");
+            vcs_post_dispatch_hook(io_runtime, read_context, pal_commit, submitter_uid);
+            require(deferred_io_resumes.empty() && thread_table.current_uid == worker_uid &&
+                        read_context.pc == pal_read_return && read_context.gpr[2] == byte_count,
+                    "PAL UMD worker remained blocked on the audio thread after publication");
             file_table = FileTable{};
         }
 

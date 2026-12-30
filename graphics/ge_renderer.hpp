@@ -105,6 +105,9 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                          std::uint64_t lighting_state_revision = 0u,
                          bool collect_diagnostic_stats = true);
 
+// Supplies the guest clock to the world-lighting path for dusk/night visibility.
+void ge_renderer_set_game_clock(std::uint32_t hour, std::uint32_t minute) noexcept;
+
 // Time spent inside the per-fragment pixel loop, and the triangles that reached
 // it, since the last reset.  Only accumulated when PSPRECOMP_GE_PHASE_DIAG is
 // set.  The rest of ge_us is per-triangle geometry: clipping, viewport
@@ -120,13 +123,23 @@ struct GePhaseTotals {
     std::uint64_t pixel_loop_ns{};
     std::uint64_t triangles{};
     std::uint64_t draw_setup_ns{};      // GE register decode + fragment setup, per draw
-    std::uint64_t texture_upload_ns{};  // PSP mip chain decode and Vulkan upload
-    std::uint64_t vertex_decode_ns{};   // index read + decode_vertex, whole draw
+    std::uint64_t texture_upload_ns{};  // Total host texture preparation
+    std::uint64_t vertex_decode_ns{};   // Total index prep and vertex decode
     std::uint64_t gpu_stage_ns{};       // legacy Stage 22 staging into the upload ring
     std::uint64_t triangle_prep_ns{};   // clip, viewport transform, cull
     std::uint64_t gpu_accumulate_ns{};  // prepared triangles -> Vulkan frame buffer
     std::uint64_t primitives{};
     std::uint64_t vertices{};
+    std::uint64_t texture_lookup_ns{};  // HD replacement lookup
+    std::uint64_t texture_decode_ns{};  // PSP decode/mipmaps or HD staging copy
+    std::uint64_t texture_submit_ns{};  // Backend resource preparation on the host
+    std::uint64_t model_index_ns{};     // Index stream reads and model remapping
+    std::uint64_t model_vertex_ns{};    // CPU model vertex decode
+    std::uint64_t legacy_vertex_ns{};   // Legacy vertex decode, including its index reads
+    std::uint64_t primitive_ns{};       // Entire render_ge_primitive call, including its phases
+    std::uint64_t triangle_emit_ns{};   // Model index generation and flat-shaded vertex copies
+    std::uint64_t direct_model_triangle_vertices_eligible{};
+    std::uint64_t direct_model_triangle_vertices_selected{};
 };
 [[nodiscard]] GePhaseTotals ge_phase_totals() noexcept;
 void reset_ge_phase_totals() noexcept;

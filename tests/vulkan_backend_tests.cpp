@@ -1,4 +1,7 @@
 #include "ge_gpu_backend.hpp"
+#include "ge_temporal_math.hpp"
+#include "vcs_config.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -6,6 +9,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 using namespace vcs;
@@ -24,16 +28,17 @@ GeGpuDrawDescriptor draw(std::uint32_t address) {
     d.through = true;
     return d;
 }
-void quad(GeGpuDrawDescriptor d, std::uint32_t color, float depth = 0) {
+void quad(GeGpuDrawDescriptor d, std::uint32_t color, float depth = 0,
+          float left = 0, float right = 480, float top = 0, float bottom = 272) {
     std::array<GeGpuVertex, 6> v;
-    constexpr std::array<std::array<float, 2>, 6> xy{
-        {{0, 0}, {480, 0}, {0, 272}, {480, 0}, {480, 272}, {0, 272}}};
+    const std::array<std::array<float, 2>, 6> xy{{
+        {left, top}, {right, top}, {left, bottom}, {right, top}, {right, bottom}, {left, bottom}}};
     for (unsigned i = 0; i < 6; ++i) {
         v[i].x = xy[i][0];
         v[i].y = xy[i][1];
         v[i].z = depth;
         v[i].rgba = color;
-        // PSP through-mode UV coordinates are expressed in texels.
+        // Screen-space submissions use texel coordinates.
         v[i].u = xy[i][0] / 480 * d.texture_width;
         v[i].v = xy[i][1] / 272 * d.texture_height;
     }
@@ -54,6 +59,156 @@ void pixel(unsigned x, unsigned y, int red, int green, int blue, int tolerance =
     }
 }
 void finish() { require(ge_gpu_backend_finish_color_frame(0), "GPU frame produced"); }
+void frame_generation_test(bool asynchronous) {
+    VulkanBackendConfiguration config;
+    config.width = config.height = 128;
+    config.frame_generation = true;
+    config.async_readback = asynchronous;
+    std::string error;
+    if (!initialize_vulkan_backend(config, error)) throw std::runtime_error(error);
+    if (!ge_gpu_backend_report().frame_generation_available) {
+        shutdown_ge_gpu_backend();
+        if (std::getenv("VCS_TEST_FRAME_GENERATION"))
+            throw std::runtime_error("frame generation requested on an unsupported device");
+        return;
+    }
+    ge_gpu_backend_set_display_framebuffer(0);
+    const auto render = [asynchronous](std::uint64_t vblank, float shift) {
+        quad(draw(0), 0xff101010u);
+        quad(draw(0), 0xfff0f0f0u, 0, (32 + shift) * 3.75f, (80 + shift) * 3.75f, 51, 221);
+        quad(draw(0), 0xff0000ffu, 0, 0, 60, 0, 34);
+        if (asynchronous) {
+            require(!ge_gpu_backend_finish_color_frame(vblank), "generation submission remains pending");
+            require(ge_gpu_backend_finish_color_frame(vblank + 1), "generation fence publishes the frame");
+        } else {
+            require(ge_gpu_backend_finish_color_frame(vblank), "synchronous generation frame");
+        }
+    };
+    render(1, 0);
+    require(ge_gpu_backend_interpolated_frame_rgba().empty(), "first frame only seeds history");
+    const auto first = ge_gpu_backend_game_frame_rgba();
+    const std::vector<std::byte> previous(first.begin(), first.end());
+    render(3, 16);
+    const auto midpoint = ge_gpu_backend_interpolated_frame_rgba();
+    const auto current = ge_gpu_backend_game_frame_rgba();
+    require(ge_gpu_backend_report().generated_frames == 1 && midpoint.size() == 128u * 128u * 4u,
+            "one complete interpolated image");
+    require(std::memcmp(previous.data(), midpoint.data(), midpoint.size()) != 0 &&
+            std::memcmp(current.data(), midpoint.data(), midpoint.size()) != 0,
+            "the midpoint is distinct from both endpoints");
+    const auto channel = [&](unsigned x, unsigned y) { return int(midpoint[(y * 128 + x) * 4]); };
+    require(channel(44, 64) > 150 && channel(35, 64) < 80,
+            "the moving edge advances between the input positions");
+    require(channel(8, 8) == 255, "stationary overlay retains its color");
+    render(20, 32);
+    require(ge_gpu_backend_interpolated_frame_rgba().empty() &&
+            ge_gpu_backend_report().generated_frames == 1, "a gap does not publish a stale midpoint");
+    if (asynchronous) {
+        quad(draw(0), 0xff303030u);
+        require(!ge_gpu_backend_finish_color_frame(21), "a generated frame can be in flight during disable");
+    }
+    require(ge_gpu_backend_set_frame_generation(false, error), "disable generation live");
+    require(ge_gpu_backend_interpolated_frame_rgba().empty(), "disable immediately clears borrowed output");
+    if (asynchronous)
+        require(ge_gpu_backend_finish_color_frame(22), "disable preserves the in-flight real frame");
+    render(23, 0);
+    require(ge_gpu_backend_report().generated_frames == 1 &&
+            ge_gpu_backend_interpolated_frame_rgba().empty(), "disabled generation does not publish a midpoint");
+    require(ge_gpu_backend_set_frame_generation(true, error), "enable generation live again");
+    render(24, 0);
+    require(ge_gpu_backend_interpolated_frame_rgba().empty(), "re-enabled generation starts with fresh history");
+    render(25, 16);
+    require(ge_gpu_backend_report().generated_frames == 2, "generation resumes without restarting the renderer");
+    shutdown_ge_gpu_backend();
+    std::cout << "Vulkan frame generation passed (async=" << asynchronous << ")\n";
+}
+void temporal_scene_test(bool asynchronous) {
+    VulkanBackendConfiguration config;
+    config.width = config.height = 64;
+    config.temporal_diagnostics = true;
+    config.async_readback = asynchronous;
+    std::string error;
+    require(initialize_vulkan_backend(config, error), error.c_str());
+    ge_gpu_backend_set_display_framebuffer(0);
+
+    auto scene = draw(0);
+    scene.through = false;
+    scene.depth_test_enabled = scene.depth_write_enabled = true;
+    scene.depth_function = 7;
+    std::array<float, 12> view{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const std::array<float, 16> projection{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, -1, 0};
+    const std::array<float, 6> viewport{240, 136, 240, 136, 0, 0};
+    for (unsigned frame = 0; frame < 2; ++frame) {
+        view[9] = static_cast<float>(frame);
+        ge_gpu_backend_observe_camera(view, projection, viewport, {}, scene, scene.vertex_count);
+        quad(scene, 0xff0000ff, 32767.5f);
+        quad(draw(0), 0xffff0000);
+        if (asynchronous) {
+            require(!ge_gpu_backend_finish_color_frame(frame), "scene remains pending until the fence");
+            require(ge_gpu_backend_report().temporal_scene_samples == frame, "no in-flight scene probe read");
+        }
+        finish();
+        auto report = ge_gpu_backend_report();
+        require(report.temporal_scene_samples == frame + 1, "one pre-overlay sample per world frame");
+        require(report.temporal_camera_updates == frame, "camera changes tracked across captures");
+        require(report.temporal_scene_center_rgba == 0xff0000ff, "pre-overlay scene color is red");
+        require(std::abs(report.temporal_scene_center_depth - .5f) < .001f, "scene depth preserved");
+        pixel(32, 32, 0, 0, 255);
+    }
+    quad(draw(0), 0xff00ff00);
+    if (asynchronous) (void)ge_gpu_backend_finish_color_frame(2);
+    finish();
+    require(ge_gpu_backend_report().temporal_scene_samples == 2, "2D-only frame does not reuse scene camera");
+    shutdown_ge_gpu_backend();
+}
+
+void temporal_upscaler_probe_test(bool fsr = false) {
+    VulkanBackendConfiguration config;
+    config.output_width = 1280;
+    config.output_height = 720;
+    const auto *requested = std::getenv("VCS_TEST_DLSS");
+    const std::string preset = requested ? requested : "Quality";
+    config.dlss = preset == "Balanced" ? DlssQuality::Balanced :
+                  preset == "UltraQuality" ? DlssQuality::UltraQuality : DlssQuality::Quality;
+    config.width = config.dlss == DlssQuality::Balanced ? 742 : config.dlss == DlssQuality::Quality ? 853 : 1280;
+    config.height = config.dlss == DlssQuality::Balanced ? 418 : config.dlss == DlssQuality::Quality ? 480 : 720;
+    config.fsr_temporal = fsr;
+    if (fsr) config.dlss = DlssQuality::Off;
+    std::string error;
+    require(initialize_vulkan_backend(config, error), error.c_str());
+    const auto capability = ge_gpu_backend_report();
+    require(fsr ? capability.fsr_temporal_available : capability.dlss_available, "temporal upscaler unavailable");
+    ge_gpu_backend_set_display_framebuffer(0x88000);
+
+    auto scene = draw(0x88000);
+    scene.through = false;
+    scene.depth_test_enabled = scene.depth_write_enabled = true;
+    scene.depth_function = 7;
+    std::array<float, 12> view{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    const std::array<float, 16> projection{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, -1, 0};
+    const std::array<float, 6> viewport{240, 136, 240, 136, 0, 0};
+    for (std::uint64_t frame = 1; frame <= 4; ++frame) {
+        view[9] += 0.001f;
+        ge_gpu_backend_observe_camera(view, projection, viewport, {}, scene, scene.vertex_count, {32767, 32767});
+        quad(scene, 0xff0000ff, 32767.5f);
+        auto overlay = draw(0x88000);
+        overlay.scissor_x1 = 95;
+        overlay.scissor_y1 = 71;
+        quad(overlay, 0xffff0000);
+        require(ge_gpu_backend_finish_color_frame(frame), "upscaled frame produced");
+        const auto report = ge_gpu_backend_report();
+        require(fsr ? report.fsr_temporal_active : report.dlss_active, "temporal upscaler dispatched");
+        const auto output = ge_gpu_backend_game_frame_rgba();
+        require(output.size() == 1280u * 720u * 4u, "DLSS output size");
+        const auto center = (360u * 1280u + 640u) * 4u;
+        const auto corner = (32u * 1280u + 32u) * 4u;
+        require(unsigned(output[center]) > 220 && unsigned(output[center + 2]) < 30, "NGX scene color");
+        require(unsigned(output[corner]) < 5 && unsigned(output[corner + 2]) > 250, "overlay after NGX");
+    }
+    std::cerr << (fsr ? "AMD FSR" : "NVIDIA DLSS")
+              << ": temporal output and native-resolution overlay passed\n";
+    shutdown_ge_gpu_backend();
+}
 GeGpuDrawDescriptor texture_draw(unsigned id, unsigned size = 1024) {
     auto d = draw(0);
     d.texture_enabled = true;
@@ -395,7 +550,11 @@ void geometry_test(bool asynchronous) {
 // buffer resets. The reference deliberately emits all bindings for every draw.
 void command_state_test(bool asynchronous) {
     auto render = [&](bool cache) {
+#ifdef _WIN32
+        _putenv_s("PSPRECOMP_VULKAN_STATE_CACHE", cache ? "1" : "0");
+#else
         setenv("PSPRECOMP_VULKAN_STATE_CACHE", cache ? "1" : "0", 1);
+#endif
         VulkanBackendConfiguration config;
         config.width = config.height = 64;
         config.async_readback = asynchronous;
@@ -443,7 +602,11 @@ void command_state_test(bool asynchronous) {
     };
     const auto reference = render(false);
     require(render(true) == reference, "command-state reuse must preserve every rendered pixel");
+#ifdef _WIN32
+    _putenv_s("PSPRECOMP_VULKAN_STATE_CACHE", "");
+#else
     unsetenv("PSPRECOMP_VULKAN_STATE_CACHE");
+#endif
     std::cout << "Command-state/uniform reuse matches uncached output across frame/target changes\n";
 }
 
@@ -488,6 +651,19 @@ void warm_texture_cache_test(bool asynchronous) {
     complete();
     require(ge_gpu_backend_report().resident_texture_bytes == initial.resident_texture_bytes,
             "sampler alias must not count shared memory twice");
+    auto replacement = texture_draw(600, 4);
+    replacement.texture_replacement_id = 1;
+    upload_solid(replacement, 60, 150);
+    quad(replacement, 0xffffffff);
+    complete();
+    const auto replacement_bytes = ge_gpu_backend_report().resident_texture_bytes;
+    auto reloaded = texture_draw(601, 4);
+    reloaded.texture_replacement_id = replacement.texture_replacement_id;
+    require(ge_gpu_backend_adopt_shared_texture(reloaded), "a streamed texture reuses the same replacement");
+    quad(reloaded, 0xffffffff);
+    complete();
+    require(ge_gpu_backend_report().resident_texture_bytes == replacement_bytes,
+            "the same PNG does not occupy a second Vulkan allocation");
     // Replacing a just-uploaded but undrawn texture must also respect the fence.
     auto unused = texture_draw(200, 8);
     upload_solid(unused, 180, 20);
@@ -501,11 +677,187 @@ void warm_texture_cache_test(bool asynchronous) {
     shutdown_ge_gpu_backend();
     std::cout << "Warm cache avoids full scans; aliases and pending uploads preserve image lifetime\n";
 }
+
+void deferred_texture_release_test(bool asynchronous) {
+    VulkanBackendConfiguration config;
+    config.width = config.height = 64;
+    config.texture_cache_entries = 1;
+    config.async_readback = asynchronous;
+    std::string error;
+    require(initialize_vulkan_backend(config, error), error.c_str());
+    ge_gpu_backend_set_display_framebuffer(0);
+
+    const auto kept = texture_draw(0, 4);
+    const auto evicted = texture_draw(1, 4);
+    upload_solid(kept, 60, 150);
+    upload_solid(evicted, 180, 20);
+    quad(kept, 0xffffffff);
+    quad(evicted, 0xffffffff);
+    (void)ge_gpu_backend_finish_color_frame(0);
+
+    quad(kept, 0xffffffff);
+    finish();
+    const auto queued = ge_gpu_backend_report();
+    require(queued.vulkan_retired_texture_count == 1 && queued.vulkan_retired_texture_bytes > 0 &&
+            queued.vulkan_retired_texture_descriptors == 1, "entry-only pressure defers the last image reference");
+    auto alias = evicted;
+    alias.texture_min_linear = true;
+    require(!ge_gpu_backend_adopt_shared_texture(alias), "retired images cannot be adopted from the weak map");
+
+    (void)ge_gpu_backend_finish_color_frame(0);
+    const auto drained = ge_gpu_backend_report();
+    require(drained.vulkan_retired_texture_count == 0 && drained.vulkan_retired_texture_bytes == 0 &&
+            drained.vulkan_retired_texture_descriptors == 0, "an empty frame drains retired images after the fence");
+    upload_solid(alias, 20, 180);
+    quad(alias, 0xffffffff);
+    if (asynchronous) (void)ge_gpu_backend_finish_color_frame(0);
+    finish();
+    pixel(32, 32, 20, 0, 180);
+    shutdown_ge_gpu_backend();
+}
+
+void recycle_texture_object_test(bool asynchronous, bool queue_old_key) {
+    VulkanBackendConfiguration config;
+    config.width = config.height = 64;
+    config.texture_cache_entries = 1;
+    config.async_readback = asynchronous;
+    std::string error;
+    require(initialize_vulkan_backend(config, error), error.c_str());
+    ge_gpu_backend_set_display_framebuffer(0);
+    const auto complete = [asynchronous] {
+        if (asynchronous) (void)ge_gpu_backend_finish_color_frame(0);
+        finish();
+    };
+
+    const auto red = texture_draw(31, 4);
+    const auto blue = texture_draw(32, 4);
+    upload_solid(red, 255, 0);
+    quad(red, 0xffffffff);
+    complete();
+    pixel(32, 32, 255, 0, 0);
+
+    auto red_alias = red;
+    red_alias.texture_min_linear = true;
+    if (queue_old_key) {
+        upload_solid(red_alias, 255, 0);
+        quad(red_alias, 0xffffffff, 0, 0, 240);
+    }
+    upload_solid(blue, 0, 255);
+    quad(blue, 0xffffffff, 0, queue_old_key ? 240 : 0);
+    complete();
+    require(ge_gpu_backend_report().vulkan_texture_object_reuses == 1,
+            "matching eviction reuses the Vulkan image during upload");
+    pixel(48, 32, 0, 0, 255);
+    if (queue_old_key) {
+        pixel(16, 32, 255, 0, 0);
+        shutdown_ge_gpu_backend();
+        return;
+    }
+
+    require(!ge_gpu_backend_adopt_shared_texture(red_alias),
+            "old content cannot adopt a recycled image");
+    auto blue_alias = blue;
+    blue_alias.texture_min_linear = true;
+    require(ge_gpu_backend_adopt_shared_texture(blue_alias),
+            "new content can adopt the recycled image");
+    quad(blue_alias, 0xffffffff);
+    complete();
+    pixel(32, 32, 0, 0, 255);
+
+    upload_solid(red_alias, 255, 0);
+    quad(red_alias, 0xffffffff);
+    complete();
+    pixel(32, 32, 255, 0, 0);
+    shutdown_ge_gpu_backend();
+}
+
+void recycle_texture_burst_test() {
+    constexpr unsigned texture_count = 160;
+    VulkanBackendConfiguration config;
+    config.width = config.height = 64;
+    config.texture_cache_entries = texture_count;
+    std::string error;
+    require(initialize_vulkan_backend(config, error), error.c_str());
+    ge_gpu_backend_set_display_framebuffer(0);
+
+    for (unsigned index = 0; index < texture_count; ++index) {
+        const auto texture = texture_draw(1000 + index, 4);
+        upload_solid(texture, index + 1, 0);
+        quad(texture, 0xffffffff);
+    }
+    finish();
+    pixel(32, 32, texture_count, 0, 0);
+
+    for (unsigned index = 0; index < texture_count; ++index) {
+        const auto texture = texture_draw(1000 + texture_count + index, 4);
+        upload_solid(texture, 0, index + 1);
+        quad(texture, 0xffffffff);
+    }
+    finish();
+    require(ge_gpu_backend_report().vulkan_texture_object_reuses == texture_count,
+            "burst reuses more than 128 compatible textures within the memory budget");
+    pixel(32, 32, 0, 0, texture_count);
+    shutdown_ge_gpu_backend();
+}
 } // namespace
 int main() {
     try {
+        if (std::getenv("VCS_TEST_FRAME_GENERATION")) {
+            frame_generation_test(false);
+            frame_generation_test(true);
+            return 0;
+        }
+        if (std::getenv("VCS_TEST_DLSS")) {
+            temporal_upscaler_probe_test();
+            return 0;
+        }
+        if (std::getenv("VCS_TEST_FSR_TEMPORAL")) {
+            temporal_upscaler_probe_test(true);
+            return 0;
+        }
+        for (bool fxaa : {false, true}) {
+            VulkanBackendConfiguration post;
+            post.width = post.height = 64;
+            post.output_width = 111;
+            post.output_height = 97;
+            post.async_readback = true;
+            post.fxaa = fxaa;
+            std::string error;
+            if (!initialize_vulkan_backend(post, error)) throw std::runtime_error(error);
+            ge_gpu_backend_set_display_framebuffer(0);
+            quad(draw(0), 0xff406080u);
+            require(!ge_gpu_backend_finish_color_frame(1), "first FSR frame remains pending");
+            require(ge_gpu_backend_finish_color_frame(2), "FSR frame reaches readback");
+            const auto report = ge_gpu_backend_report();
+            const auto pixels = ge_gpu_backend_game_frame_rgba();
+            require(report.offscreen_width == 64 && report.frame_width() == 111 && report.frame_height() == 97,
+                    "FSR preserves separate internal and output dimensions");
+            require(pixels.size() == 111u * 97u * 4u, "FSR output buffer length");
+            const auto center = 4u * (48u * 111u + 55u);
+            require(std::abs(int(pixels[center]) - 128) <= 2 &&
+                    std::abs(int(pixels[center + 1]) - 96) <= 2 &&
+                    std::abs(int(pixels[center + 2]) - 64) <= 2,
+                    "postprocess preserves a flat color");
+            shutdown_ge_gpu_backend();
+        }
+        std::cout << "FSR 1 EASU/RCAS with and without FXAA passed\n";
         warm_texture_cache_test(false);
         warm_texture_cache_test(true);
+        if (const char *deferred = std::getenv("PSPRECOMP_VULKAN_DEFER_TEXTURE_RELEASE");
+            deferred && std::string_view(deferred) == "1") {
+            deferred_texture_release_test(false);
+            deferred_texture_release_test(true);
+            std::cout << "Deferred texture eviction preserves cache and fence semantics\n";
+        }
+        if (const char *reuse = std::getenv("PSPRECOMP_VULKAN_RECYCLE_TEXTURE_OBJECTS");
+            reuse && (std::string_view(reuse) == "1" || std::string_view(reuse) == "512")) {
+            for (bool asynchronous : {false, true}) {
+                recycle_texture_object_test(asynchronous, false);
+                recycle_texture_object_test(asynchronous, true);
+            }
+            std::cout << "Recycled texture objects preserve pixels and invalidate old aliases\n";
+            if (std::string_view(reuse) == "512") recycle_texture_burst_test();
+        }
         command_state_test(false);
         command_state_test(true);
         geometry_test(false);
@@ -562,8 +914,34 @@ int main() {
         finish();
         pixel(32, 32, 0, 0, 255);
 
+        // Both GE vertex modes submit texel-space UVs after CPU projection.
+        auto projected = texture_draw(59, 2);
+        projected.framebuffer_address = 0x1c0000;
+        projected.alpha_test_enabled = true;
+        projected.alpha_function = 6;
+        projected.alpha_reference = 128;
+        projected.alpha_mask = 255;
+        constexpr std::array<std::uint8_t, 16> pattern{
+            255, 0, 0, 255, 0, 255, 0, 255,
+            0, 0, 255, 255, 0, 0, 0, 0,
+        };
+        require(ge_gpu_backend_upload_decoded_texture(projected, 2, 2,
+                    std::as_bytes(std::span(pattern))), "projected texture upload accepted");
+        ge_gpu_backend_set_display_framebuffer(projected.framebuffer_address);
+        for (bool through : {true, false}) {
+            quad(draw(projected.framebuffer_address), 0xff00ffffu);
+            projected.through = through;
+            quad(projected, 0xffffffffu);
+            finish();
+            pixel(24, 24, 255, 0, 0);
+            pixel(40, 24, 0, 255, 0);
+            pixel(24, 40, 0, 0, 255);
+            pixel(40, 40, 255, 255, 0);
+        }
+
         // The PSP uses nonzero LOD bias; MoltenVK cannot put it in VkSampler.
         // At one texel per pixel, +1 bias must choose the green 32x32 mip.
+        ge_gpu_backend_set_display_framebuffer(d.framebuffer_address);
         d.texture_width = d.texture_height = d.texture_buffer_width = 64;
         d.texture_mipmap_enabled = true;
         d.texture_max_level = 2;
@@ -659,10 +1037,19 @@ int main() {
         require(ge_gpu_backend_finish_color_frame(101),"previous asynchronous frame completed");
         pixel(32,32,255,0,0);
         require(ge_gpu_backend_report().game_frame_vblank==100,"readback must retain its original frame index");
+        const auto published = ge_gpu_backend_game_frame_rgba();
+        std::vector<std::byte> screenshot(published.size());
+        require(ge_gpu_backend_copy_game_frame_rgba(screenshot), "copy published asynchronous frame");
+        require(std::equal(screenshot.begin(), screenshot.end(), published.begin()),
+                "screenshot and borrowed view must expose the same completed frame");
         require(ge_gpu_backend_finish_color_frame(102),"pending frame drains without new draws");
         pixel(32,32,0,0,255);
         require(ge_gpu_backend_report().game_frame_vblank==101,"second readback frame index");
         shutdown_ge_gpu_backend();
+        const std::size_t center = (32u * 64u + 32u) * 4u;
+        require(screenshot.size() > center + 2u && screenshot[center] == std::byte{255} &&
+                    screenshot[center + 1u] == std::byte{0} && screenshot[center + 2u] == std::byte{0},
+                "owned snapshot keeps its pixels after another publication and backend shutdown");
         std::cout << "Asynchronous frame completion and in-flight texture lifetime passed\n";
         display_flip_test(false);
         display_flip_test(true);
@@ -673,6 +1060,9 @@ int main() {
         memory_pressure_test(false);
         memory_pressure_test(true);
         std::cout << "HD upload rollover, content replacement, shared images and cache budgets passed\n";
+        temporal_scene_test(false);
+        temporal_scene_test(true);
+        std::cout << "Pre-overlay color, depth and camera capture passed\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

@@ -1,0 +1,2 @@
+#define VCS_MENU_FONT 101
+#define VCS_MENU_FONT_LICENSE 102

@@ -1,0 +1,53 @@
+#pragma once
+
+namespace vcs {
+inline constexpr unsigned char kDx12FsrPortabilityHlsl[] = {@VCS_FSR1_PORTABILITY_HLSL@};
+inline constexpr unsigned char kDx12FsrFiltersHlsl[] = {@VCS_FSR1_FILTERS_HLSL@};
+inline constexpr char kDx12FsrDefinesHlsl[] = R"VCS_FSR_HLSL(
+#define A_GPU 1
+#define A_HLSL 1
+#define FSR_EASU_F 1
+#define FSR_RCAS_F 1
+)VCS_FSR_HLSL";
+
+inline constexpr char kDx12FsrShaderHlsl[] = R"VCS_FSR_HLSL(
+Texture2D<float4> FsrInput : register(t0);
+SamplerState FsrSampler : register(s0);
+cbuffer FsrOptions : register(b1) {
+    uint OutputWidth;
+    uint OutputHeight;
+};
+
+float4 FsrEasuRF(float2 uv) { return FsrInput.GatherRed(FsrSampler, uv); }
+float4 FsrEasuGF(float2 uv) { return FsrInput.GatherGreen(FsrSampler, uv); }
+float4 FsrEasuBF(float2 uv) { return FsrInput.GatherBlue(FsrSampler, uv); }
+float4 FsrRcasLoadF(int2 pixel) {
+    return FsrInput.Load(int3(clamp(pixel, int2(0, 0),
+                                  int2(OutputWidth, OutputHeight) - 1), 0));
+}
+void FsrRcasInputF(inout float r, inout float g, inout float b) {}
+
+struct FsrPixelInput {
+    float4 position : SV_POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+float4 EasuPS(FsrPixelInput input) : SV_TARGET {
+    uint width, height;
+    FsrInput.GetDimensions(width, height);
+    uint4 c0, c1, c2, c3;
+    FsrEasuCon(c0, c1, c2, c3, width, height, width, height, OutputWidth, OutputHeight);
+    float3 color;
+    FsrEasuF(color, uint2(input.position.xy), c0, c1, c2, c3);
+    return float4(color, 1.0);
+}
+float4 RcasPS(FsrPixelInput input) : SV_TARGET {
+    uint4 c;
+    FsrRcasCon(c, 0.25);
+    float3 color;
+    FsrRcasF(color.r, color.g, color.b,
+             uint2(input.uv * float2(OutputWidth, OutputHeight)), c);
+    return float4(color, 1.0);
+}
+)VCS_FSR_HLSL";
+}

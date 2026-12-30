@@ -10,6 +10,8 @@
 
 namespace vcs {
 
+enum class DlssQuality : std::uint8_t;
+
 enum class GeGpuBackendKind : std::uint8_t {
     Software,
     DirectX12,
@@ -58,6 +60,7 @@ struct GeGpuDrawDescriptor {
     // and sampler state several times for the same PRIM. Zero means "compute".
     std::uint64_t texture_cache_key_hint{};
     std::uint64_t texture_image_key_hint{};
+    std::uint64_t texture_replacement_id{};
     bool texture_swizzled{};
     // Full PSP GE filter/mipmap state. texture_linear remains the legacy alias
     // for magnification filtering so older probes and packages stay source-compatible.
@@ -211,6 +214,14 @@ struct GeGpuBackendReport {
     bool shader_modules_created{};
     bool graphics_pipeline_created{};
     bool offscreen_self_test_passed{};
+    bool dlss_available{};
+    bool dlss_active{};
+    bool dlss_fg_supported{};
+    int dlss_fg_support_code{};
+    bool fsr_temporal_available{};
+    bool fsr_temporal_active{};
+    bool frame_generation_available{};
+    std::uint64_t generated_frames{};
     std::uint32_t physical_device_count{};
     std::uint32_t graphics_queue_family{0xFFFFFFFFu};
     std::uint32_t memory_type_index{0xFFFFFFFFu};
@@ -249,6 +260,7 @@ struct GeGpuBackendReport {
     // PSPRECOMP_GPU_TIMING_DIAG is set; they do not change renderer policy.
     std::uint64_t perf_wait_for_frame_calls{};
     std::uint64_t perf_wait_for_frame_ns{};
+    std::uint64_t perf_wait_for_frame_source_vblank{};
     std::uint64_t perf_upload_flush_wait_calls{};
     std::uint64_t perf_upload_flush_wait_ns{};
     std::uint64_t perf_acquire_calls{};
@@ -257,8 +269,18 @@ struct GeGpuBackendReport {
     std::uint64_t perf_queue_submit_ns{};
     std::uint64_t perf_queue_present_calls{};
     std::uint64_t perf_queue_present_ns{};
+    std::uint64_t dx12_present_accepted{};
+    std::uint64_t dx12_present_busy{};
+    std::uint64_t perf_readback_copy_ns{};
     std::uint64_t perf_finish_frame_calls{};
     std::uint64_t perf_finish_frame_ns{};
+    std::uint64_t perf_texture_resource_calls{};
+    std::uint64_t perf_texture_resource_ns{};
+    std::uint64_t perf_image_memory_allocate_ns{};
+    std::uint64_t perf_vulkan_cache_prune_ns{};
+    std::uint64_t perf_vulkan_inflight_release_ns{};
+    std::uint64_t perf_vulkan_pending_texture_ns{};
+    std::uint64_t perf_vulkan_retired_texture_drain_ns{};
     std::uint64_t rejected_gpu_draws{};
     std::uint32_t offscreen_width{};
     std::uint32_t offscreen_height{};
@@ -282,7 +304,19 @@ struct GeGpuBackendReport {
     std::uint64_t hw_transform_index_reuses{};
     std::uint64_t game_textured_draws_without_texture{};
     std::uint64_t game_vertex_overflows{};
+    std::uint32_t presentation_width{};
+    std::uint32_t presentation_height{};
+    [[nodiscard]] std::uint32_t frame_width() const noexcept {
+        return presentation_width ? presentation_width : offscreen_width;
+    }
+    [[nodiscard]] std::uint32_t frame_height() const noexcept {
+        return presentation_height ? presentation_height : offscreen_height;
+    }
     std::uint64_t game_frame_readback_bytes{};
+    std::uint64_t temporal_scene_samples{};
+    std::uint64_t temporal_camera_updates{};
+    std::uint32_t temporal_scene_center_rgba{};
+    float temporal_scene_center_depth{};
     std::uint64_t game_frame_changed_pixels{};
     std::uint64_t game_frame_checksum{};
     std::uint64_t game_frame_vblank{};
@@ -299,6 +333,8 @@ struct GeGpuBackendReport {
     std::uint64_t texture_images_created{};
     std::uint64_t texture_image_uploads{};
     std::uint64_t texture_image_upload_bytes{};
+    std::uint64_t dx12_vertex_upload_bytes{};
+    std::uint64_t dx12_index_upload_bytes{};
     // Stage 26: descriptor-backed sampling of the Stage 25 RGBA8 VkImages.
     bool texture_descriptor_layout_created{};
     bool texture_descriptor_pool_created{};
@@ -372,6 +408,12 @@ struct GeGpuBackendReport {
     // at zero is the cache working; unbound_textured_draws rising again means
     // the working set no longer fits and the ceilings need raising.
     std::uint64_t evicted_textures{};
+    std::uint64_t vulkan_evicted_texture_aliases{};
+    std::uint64_t vulkan_evicted_last_image_refs{};
+    std::uint64_t vulkan_retired_texture_count{};
+    std::uint64_t vulkan_retired_texture_bytes{};
+    std::uint64_t vulkan_retired_texture_descriptors{};
+    std::uint64_t vulkan_texture_object_reuses{};
     std::uint64_t resident_texture_bytes{}, resident_target_bytes{};
     std::uint64_t resident_target_count{}, upload_batch_flushes{};
     std::uint64_t recycled_texture_descriptor_sets{};
@@ -417,15 +459,27 @@ struct GeGpuBackendReport {
 // returns the completed framebuffer to the SDL presentation host.
 struct VulkanBackendConfiguration {
     bool enabled{true};
+    // Opt-in product defaults for the measured Vulkan allocation/readback path.
+    // Direct backend tests leave this false unless they request it explicitly.
+    bool performance_tuning{};
     std::uint32_t width{480}, height{272};
     std::uint32_t texture_cache_entries{4096};
     std::uint32_t texture_cache_mb{256};
     std::uint32_t anisotropic_filtering{1};
     bool async_readback{false};
+    bool fxaa{false};
+    DlssQuality dlss{};
+    bool fsr_temporal{};
+    bool frame_generation{false};
+    std::uint32_t output_width{}, output_height{};
+    bool temporal_diagnostics{false};
 };
 [[nodiscard]] bool initialize_vulkan_backend(const VulkanBackendConfiguration &configuration, std::string &error);
 [[nodiscard]] bool initialize_ge_gpu_backend(std::string &error);
 void shutdown_ge_gpu_backend() noexcept;
+void shutdown_ge_gpu_backend_for_exit() noexcept;
+[[nodiscard]] bool ge_gpu_backend_reconfigure(std::string &error);
+[[nodiscard]] bool ge_gpu_backend_set_frame_generation(bool enabled, std::string &error);
 
 [[nodiscard]] bool ge_gpu_backend_active() noexcept;
 [[nodiscard]] bool ge_gpu_backend_transfer_ready() noexcept;
@@ -439,7 +493,8 @@ void ge_gpu_backend_observe_camera(const std::array<float, 12> &view,
                                    const std::array<float, 6> &viewport,
                                    const std::array<float, 3> &camera_position,
                                    const GeGpuDrawDescriptor &draw,
-                                   std::uint32_t vertex_weight) noexcept;
+                                   std::uint32_t vertex_weight,
+                                   const std::array<float, 2> &depth_viewport = {}) noexcept;
 
 // Stages already-decoded vertices into a persistently mapped Vulkan buffer.
 // This does not replace the software rasterizer yet; it proves that real VCS
@@ -508,6 +563,11 @@ void ge_gpu_backend_note_through_extent(const GeGpuDrawDescriptor &draw,
 // memory every time even though the result is thrown away.
 [[nodiscard]] bool ge_gpu_backend_adopt_shared_texture(
     const GeGpuDrawDescriptor &draw) noexcept;
+[[nodiscard]] bool ge_gpu_backend_try_texture_replacement(std::size_t bytes) noexcept;
+[[nodiscard]] std::uint64_t ge_gpu_backend_pending_texture_replacement(const GeGpuDrawDescriptor &draw) noexcept;
+// Schedule another replacement lookup and report whether the cached PSP
+// texture can still be drawn with the requested guest content.
+bool ge_gpu_backend_retry_texture_replacement(const GeGpuDrawDescriptor &draw, std::uint64_t id) noexcept;
 
 // Returns true only after the complete texture state has a sampled VkImage,
 // sampler and descriptor set ready for Stage 26 draw submission.
@@ -534,7 +594,7 @@ void ge_gpu_backend_note_through_extent(const GeGpuDrawDescriptor &draw,
     std::uint32_t base_width, std::uint32_t base_height,
     std::uint32_t mip_levels, std::vector<std::byte> rgba8) noexcept;
 
-// Copies the most recently accepted decoded texture for proof/debug tooling.
+// Copies the most recently accepted decoded texture when PSPRECOMP_CAPTURE_LAST_TEXTURE is set.
 [[nodiscard]] bool ge_gpu_backend_copy_last_texture_rgba(
     std::span<std::byte> destination) noexcept;
 
@@ -611,6 +671,7 @@ void ge_gpu_backend_set_display_framebuffer(std::uint32_t address) noexcept;
 // Presenting through this avoids allocating and copying a desktop-sized RGBA
 // buffer on every vblank.
 [[nodiscard]] std::span<const std::byte> ge_gpu_backend_game_frame_rgba() noexcept;
+[[nodiscard]] std::span<const std::byte> ge_gpu_backend_interpolated_frame_rgba() noexcept;
 
 // Copies the cached 64x64 RGBA8 offscreen self-test result. This is intended
 // for validation/proof tooling; game output still comes from the software GE.

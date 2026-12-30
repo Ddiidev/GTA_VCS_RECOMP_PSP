@@ -28,6 +28,7 @@ enum class InternalResolutionMode : std::uint8_t {
     Scale,
     Custom,
     Desktop,
+    Hd720,
 };
 
 enum class RenderingBackend : std::uint8_t {
@@ -51,6 +52,7 @@ struct DisplayConfiguration {
     // time (30 is full speed), rather than merely echoing the PSP's 60 Hz
     // vblank clock.
     bool show_fps{false};
+    bool operator==(const DisplayConfiguration &) const = default;
 };
 
 struct PresentationRectangle {
@@ -81,6 +83,10 @@ struct InternalResolutionDimensions {
 enum class TextureFilter : std::uint8_t { Game, Nearest, Bilinear };
 enum class MipmapMode : std::uint8_t { Game, Off, On };
 enum class MipmapFilter : std::uint8_t { Game, Nearest, Linear };
+enum class Fsr1Quality : std::uint8_t { Off, Balanced, Quality, UltraQuality };
+[[nodiscard]] const char *fsr1_quality_name(Fsr1Quality quality) noexcept;
+enum class DlssQuality : std::uint8_t { Off, Balanced, Quality, UltraQuality };
+[[nodiscard]] const char *dlss_quality_name(DlssQuality quality) noexcept;
 
 inline constexpr float kMinGraphicsDistance = 1.0f;
 inline constexpr float kMaxGraphicsDistance = 10.0f;
@@ -88,6 +94,7 @@ inline constexpr float kMaxGraphicsDistance = 10.0f;
 struct DrawDistanceConfiguration {
     float world{1.0f}; // Dynamic camera far clip.
     float lod{1.0f};   // World model draw distances, independent of far clip.
+    bool operator==(const DrawDistanceConfiguration &) const = default;
 };
 
 struct RenderingConfiguration {
@@ -125,6 +132,7 @@ struct RenderingConfiguration {
     // repeatedly evict and re-decode city textures even while plenty of VRAM
     // remains available.
     std::uint32_t texture_cache_entries{8192u};
+    bool performance_tuning{false};
     std::uint32_t texture_cache_mb{256u};
     // Stage 39's hardware-transform frontend, which moves world/view/projection
     // and viewport onto the GPU for most projected draws.
@@ -136,12 +144,17 @@ struct RenderingConfiguration {
     // PSP textures, persistent framebuffer feedback, direct swapchain present,
     // depth precision selection and native MSAA/resolve.
     bool dx12_ge_color{false};
-    // SMAA 1x, the spatial variant. The temporal ones need per-pixel motion
-    // vectors, which this port has no way to produce. Off keeps PSP parity.
+    bool dx12_window_copy{false};
+    // Historical INI alias SMAA. Vulkan applies a spatial FXAA pass.
     bool smaa{false};
+    Fsr1Quality fsr1{Fsr1Quality::Off};
+    Fsr1Quality fsr_temporal{Fsr1Quality::Off};
+    DlssQuality dlss{DlssQuality::Off};
+    bool frame_generation{false};
     bool experimental_gpu_color_preview{false};
     bool gpu_geometry_debug_colors{false};
     std::uint64_t dump_gpu_frame_vblank{0u};
+    bool operator==(const RenderingConfiguration &) const = default;
 };
 
 [[nodiscard]] InternalResolutionDimensions resolve_internal_resolution(
@@ -259,6 +272,7 @@ struct ControlsConfiguration {
 };
 
 struct VcsConfiguration {
+    std::string game_data_directory{};
     bool texture_replacements{false};
     std::filesystem::path texture_directory{"HDTextures"};
     ControlsConfiguration controls{};

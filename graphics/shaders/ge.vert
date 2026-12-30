@@ -35,7 +35,7 @@ void main() {
     float fog=1.0;
 #elif defined(RAW_MODEL)
     vec4 position,color;vec2 uv;float q;
-    decodeModel(position,color,uv,q);
+    decodeRawModel(uint(gl_VertexIndex),position,color,uv,q);
     float fog=1.0;
 #endif
     float w=abs(position.w)<1e-12 ? 1.0 : position.w;
@@ -53,6 +53,7 @@ void main() {
         outUv=uv;
         outFog=fog;
     }
+    gl_Position.xy += uintBitsToFloat(d.format.yz) * gl_Position.w;
     outColor=color;
     if(d.mode.z!=0u) outColor=floor(clamp(color*d.colorMul+d.colorAdd,0.0,1.0)*255.0)/255.0;
     outQ=q;

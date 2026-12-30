@@ -24,9 +24,9 @@ int main() {
     Runtime rt;
     for (unsigned iteration = 0; iteration < 100; ++iteration) {
         AllegrexContext ctx{};
-        // A legal dispatcher resume point after the foreign call at 08A415F8.
+        // The revision-specific dispatcher resume following a foreign call.
         // Guest RAM and registers are initialized without loading a game image.
-        ctx.pc = 0x08A41600u;
+        ctx.pc = VCS_AOT_RESUME_PC;
         ctx.gpr[28] = 0x08808000u;
         ctx.gpr[29] = 0x09ff0000u;
         ctx.gpr[17] = ctx.gpr[4] = 0x08900000u;
@@ -40,11 +40,11 @@ int main() {
         recomp_unit_0143_entry(rt, ctx, 0, memory);
         // Chaining is disabled by CTest. The next call must yield to the
         // dispatcher with this destination and argument, never hit a stub.
-        if (ctx.pc != 0x0890043cu || ctx.gpr[4] != 0x46u) {
+        if (ctx.pc != VCS_AOT_RESUME_NEXT_PC || ctx.gpr[4] != VCS_AOT_RESUME_NEXT_ARG) {
             std::fprintf(stderr, "AOT resume %u: pc=%08x r4=%08x\n",
                 iteration, ctx.pc, ctx.gpr[4]);
             return 1;
         }
     }
-    std::puts("AOT resume at 0x08A41600 passed 100 iterations");
+    std::printf("AOT resume at 0x%08x passed 100 iterations\n", VCS_AOT_RESUME_PC);
 }

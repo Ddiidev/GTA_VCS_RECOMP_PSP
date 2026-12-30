@@ -21,16 +21,77 @@ void fixture(psprecomp::Runtime &rt) {
     m.store32(gp+7960,object);m.store32(object,0);m.store32(object+4,0);
     for(unsigned i=0;i<boom.size();++i)m.store8(script+main_size+i,boom[i]);
 }
+
+void european_routes(psprecomp::Runtime &rt) {
+    auto &memory = rt.memory();
+    rt.register_function(0x08B566B8u, [](auto &, auto &ctx) { ctx.pc = ctx.gpr[31]; }, "test-script-name-eu");
+    memory.store32(0x0886347Cu, 0x8F911F38u);
+    memory.store32(0x08A0745Cu, 0x1000FFF7u);
+    memory.store32(0x08A07460u, 0x8F84DD6Cu);
+    memory.store32(0x08A07464u, 0xAF80DD9Cu);
+    vcs::patches::install_mission_fps_patches(rt, [] { return selected_rate; });
+    memory.store32(gp - 29148, script);
+    memory.store32(gp + 8036, main_size);
+    memory.store32(gp + 8048, 0x969c);
+    memory.store32(gp + 7992, object);
+    memory.store32(object, 0);
+    memory.store32(object + 4, 0);
+    for (unsigned i = 0; i < boom.size(); ++i) memory.store8(script + main_size + i, boom[i]);
+
+    psprecomp::AllegrexContext ctx{};
+    ctx.gpr[28] = gp;
+    ctx.gpr[29] = stack;
+    ctx.gpr[16] = boom.size();
+    require(rt.invoke_isolated_aot(0x08ABC4C4, ctx), "EU loader continuation exists");
+    require(ctx.pc == 0x08863470 && ctx.gpr[31] == 0x08ABC4CC, "EU loader reaches the actual hook");
+    require(rt.invoke_isolated_aot(ctx.pc, ctx), "EU mission hook executes");
+    require(memory.load32(script + main_size + 5) == std::bit_cast<unsigned>(.015f * .5f),
+            "EU mission coefficient corrected before the first opcode");
+    for (unsigned steps = 0; ctx.pc != 0x08ABC4CC && steps < 16; ++steps) {
+        require(rt.invoke_isolated_aot(ctx.pc, ctx), "EU allocator original continuation exists");
+    }
+    require(ctx.pc == 0x08ABC4CC && ctx.gpr[29] == stack && ctx.gpr[2] == object,
+            "EU allocator preserves the original return and restores the stack");
+
+    for (const auto rate : {30u, 60u}) {
+        selected_rate = rate;
+        memory.store32(gp - 8852, 0xFFFFFFFFu);
+        memory.store32(gp - 8804, 1u);
+        ctx = {};
+        ctx.gpr[28] = gp;
+        ctx.gpr[17] = 0xFFFFFFFFu;
+        require(rt.invoke_isolated_aot(0x08A0745C, ctx), "EU limiter runs after the first VBlank");
+        require(ctx.gpr[4] == 0xFFFFFFFFu && ctx.pc == (rate == 60 ? 0x08A07464u : 0x08A0743Cu),
+                "EU limiter preserves delay load and selects the right cadence");
+        require(rt.invoke_isolated_aot(ctx.pc, ctx), "EU limiter continuation exists");
+        require(ctx.pc == (rate == 60 ? 0x08B738F4u : 0x08B73604u),
+                "EU only waits a second VBlank at 30 FPS");
+    }
+    memory.store32(gp - 8852, 1u);
+    require(rt.invoke_isolated_aot(0x08A0745C, ctx) && ctx.pc == 0x08A0743Cu,
+            "EU still waits for a pending graphics list at 60 FPS");
+    std::cout << "EU AOT loader, timing correction and 30/60 limiter paths passed\n";
 }
+}
+void test_pal_game_clock();
+
 int main() {
     try {
         psprecomp::Runtime rt;
         psprecomp::register_generated_unit_23(rt);
         psprecomp::register_generated_unit_128(rt);
         psprecomp::register_generated_unit_174(rt);
+        if (rt.has_function(0x08ABC4C4u) && rt.has_function(0x08A0745Cu)) {
+            european_routes(rt);
+            test_pal_game_clock();
+            std::cout << "PAL game, script and HUD clocks passed\n";
+            return 0;
+        }
         // Name formatting is outside the code under test; make the foreign
         // routine yield through dispatch, like a native host replacement.
         rt.register_function(0x08B562D8,[](auto &,auto &ctx){ctx.pc=ctx.gpr[31];},"test-script-name");
+        // The hook only installs over the ULUS10160 allocator prologue.
+        rt.memory().store32(0x08863470u + 12u, 0x8F911F18u);
         vcs::patches::install_mission_fps_patches(rt,[]{return selected_rate;});
         fixture(rt);
         auto &m=rt.memory();
@@ -71,7 +132,7 @@ int main() {
         selected_rate=30;vcs::patches::update_mission_fps_patches(rt,gp);
         require(m.load32(script+main_size+5)==patched_word,"replaced allocation is not written during restoration");
         require(vcs::patches::mission_frame_rate(0)==0,"replaced allocation releases policy");
-        std::cout<<"Actual AOT mission loader, StartNewScript continuation and frame-limiter paths passed\n";
+        std::cout<<"AOT mission loader and frame limiter passed\n";
         return 0;
     }catch(const std::exception&e){std::cerr<<e.what()<<'\n';return 1;}
 }

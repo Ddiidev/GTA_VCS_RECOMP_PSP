@@ -6,16 +6,18 @@ from pathlib import Path
 import sys
 
 SOURCE_SHA = 'fee2e86c7fe457ab6da463d9fdc16f156a0900adcdaa2fd260206c11907c5d65'
+EUROPE_SHA = '3efe17881a0183bf25b1a81302182a8d2f078930a43f2da8dca13cada4e361c9'
+SUPPORTED_IMAGES = {SOURCE_SHA: 'ULUS10160 1.03', EUROPE_SHA: 'ULES00502 1.02'}
 
 
 def main():
     source, output = map(Path, sys.argv[1:])
     meta = json.loads((source / 'metadata.json').read_text())
     data = (source / 'initial-memory.bin').read_bytes()
-    if (meta['format_version'] != 1 or meta['source_sha256'] != SOURCE_SHA
+    if (meta['format_version'] != 1 or meta['source_sha256'] not in SUPPORTED_IMAGES
             or meta['data_size'] != len(data)
             or meta['image_sha256'] != hashlib.sha256(data).hexdigest()):
-        raise SystemExit('Invalid game/bootstrap import; re-export the original ULUS10160 1.03 ELF')
+        raise SystemExit('Invalid game/bootstrap import; re-export a supported ELF')
     start, size = meta['load_address'], meta['image_size']
     end = start + size
     if not (0x08804000 == start < end <= 0x0A000000
@@ -42,7 +44,8 @@ def main():
         f.write('};\nconst BootImage image{\n')
         for key in ('load_address', 'image_size', 'entry', 'gp', 'arena_start'):
             f.write(f'    {meta[key]}u,\n')
-        f.write(f'    "{SOURCE_SHA}", chunks\n}};\n}}\n'
+        source_sha = meta["source_sha256"]
+        f.write(f'    "{source_sha}", "{SUPPORTED_IMAGES[source_sha]}", chunks\n}};\n}}\n'
                 'const BootImage &game_boot_image() noexcept { return image; }\n}\n')
 
 

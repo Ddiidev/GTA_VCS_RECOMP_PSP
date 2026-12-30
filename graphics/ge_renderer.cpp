@@ -41,6 +41,26 @@ namespace vcs {
 
 namespace {
 
+std::atomic<float> g_night_visibility_weight{0.0f};
+
+[[nodiscard]] float smooth_transition(float value, float start, float end) noexcept {
+    const float t = std::clamp((value - start) / (end - start), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+[[nodiscard]] float night_visibility_weight(std::uint32_t hour,
+                                            std::uint32_t minute) noexcept {
+    const float time = static_cast<float>(hour * 60u + minute);
+    constexpr float dawn_start = 5.0f * 60.0f;
+    constexpr float dawn_end = 7.0f * 60.0f;
+    constexpr float dusk_start = 17.0f * 60.0f + 30.0f;
+    constexpr float dusk_end = 19.0f * 60.0f + 30.0f;
+    if (time < dawn_start || time >= dusk_end) return 1.0f;
+    if (time < dawn_end) return 1.0f - smooth_transition(time, dawn_start, dawn_end);
+    if (time < dusk_start) return 0.0f;
+    return smooth_transition(time, dusk_start, dusk_end);
+}
+
 // Scalar helpers that the C library would otherwise turn into calls.
 //
 // A bilinear-filtered fragment ran about thirty function calls: sixteen
@@ -157,27 +177,42 @@ std::uint64_t g_ge_triangle_count{};
 // only at draw-call granularity; see GePhaseTotals for why.
 std::uint64_t g_ge_draw_setup_ns{};
 std::uint64_t g_ge_texture_upload_ns{};
-std::uint64_t g_ge_vertex_decode_ns{};
+std::uint64_t g_ge_texture_lookup_ns{};
+std::uint64_t g_ge_texture_decode_ns{};
+std::uint64_t g_ge_texture_submit_ns{};
+std::uint64_t g_ge_model_index_ns{};
+std::uint64_t g_ge_model_vertex_ns{};
+std::uint64_t g_ge_legacy_vertex_ns{};
 std::uint64_t g_ge_gpu_stage_ns{};
 std::uint64_t g_ge_triangle_prep_ns{};
 std::uint64_t g_ge_gpu_accumulate_ns{};
 std::uint64_t g_ge_primitive_count{};
 std::uint64_t g_ge_vertex_count{};
+std::uint64_t g_ge_primitive_ns{};
+std::uint64_t g_ge_triangle_emit_ns{};
+std::uint64_t g_ge_direct_model_triangle_vertices_eligible{};
+std::uint64_t g_ge_direct_model_triangle_vertices_selected{};
 
 // Accumulates into `sink` only when the phase diagnostic is enabled, so the
 // production path pays one predictable branch and no clock read.
 struct PhaseTimer {
     std::uint64_t *sink;
+    std::uint64_t *census_sink;
     std::chrono::steady_clock::time_point entry;
-    explicit PhaseTimer(std::uint64_t &target) noexcept
+    explicit PhaseTimer(std::uint64_t &target, std::uint64_t *census = nullptr) noexcept
         : sink(ge_phase_diag_enabled() ? &target : nullptr),
+          census_sink(census),
           entry(sink != nullptr ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{}) {}
-    ~PhaseTimer() {
+    ~PhaseTimer() { finish(); }
+    void finish() noexcept {
         if (sink == nullptr) return;
-        *sink += static_cast<std::uint64_t>(
+        const auto duration = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now() - entry).count());
+        *sink += duration;
+        if (census_sink != nullptr) *census_sink += duration;
+        sink = nullptr;
     }
     PhaseTimer(const PhaseTimer &) = delete;
     PhaseTimer &operator=(const PhaseTimer &) = delete;
@@ -403,15 +438,17 @@ public:
         rows_per_chunk_ = rows / static_cast<std::int32_t>(chunks);
         remainder_ = rows % static_cast<std::int32_t>(chunks);
         chunk_count_ = chunks;
-        active_participants_ = participants;
         next_chunk_.store(0u, std::memory_order_relaxed);
         pending_.store(participants - 1u, std::memory_order_relaxed);
 
-        // Publishing a new generation releases the callback and range fields.
-        // Workers acquire that generation before touching any of them.
-        generation_.fetch_add(1u, std::memory_order_release);
-        if (parked_.load(std::memory_order_acquire) != 0u)
-            generation_.notify_all();
+        // Publish the participant count with the generation. Workers that were
+        // idle for a batch may observe it after the caller starts the next one.
+        // They must decide from the published count without reading its mutable fields.
+        const auto previous = generation_.load(std::memory_order_relaxed);
+        const auto next = (previous & ~kParticipantMask) + kGenerationStep;
+        generation_.store(next | participants, std::memory_order_release);
+        // A worker may be entering wait while we publish this generation.
+        generation_.notify_all();
 
         run_available_chunks(0u);
 
@@ -427,29 +464,25 @@ public:
 
 private:
     using BodyInvoke = void (*)(void *, unsigned, std::int32_t, std::int32_t);
+    static constexpr std::uint64_t kGenerationStep = 64u;
+    static constexpr std::uint64_t kParticipantMask = kGenerationStep - 1u;
+    static_assert(kMaxThreads <= kParticipantMask);
 
     RowWorkerPool() {
-        unsigned requested = std::thread::hardware_concurrency();
-        if (requested == 0u) requested = 1u;
-        bool explicitly_configured = false;
+        unsigned requested = std::max(1u, std::thread::hardware_concurrency());
+#ifdef _WIN32
+        // A 12-thread Windows reference nearly halved process CPU with six
+        // participants and shortened the tail of the frame time distribution.
+        requested = std::min(requested, 6u);
+#endif
         if (const char *text = std::getenv("PSPRECOMP_RASTER_THREADS")) {
             char *end = nullptr;
             const unsigned long value = std::strtoul(text, &end, 10);
             if (end != text && *end == '\0' && value >= 1u && value <= kMaxThreads) {
                 requested = static_cast<unsigned>(value);
-                explicitly_configured = true;
             }
         }
-        if (!explicitly_configured) {
-            // The guest Allegrex stream is intentionally serial, but host-side
-            // decode/raster work is not.  Stage 39 capped this pool at eight
-            // participants, leaving a large part of 12/16/20/24-thread desktop CPUs
-            // idle exactly during texture-streaming spikes.  Use every logical
-            // CPU up to the pool's conservative hard limit; the caller is one of
-            // the participants, so this creates at most kMaxThreads-1 workers.
-            requested = std::min(requested, kMaxThreads);
-        }
-        worker_count_ = std::max(1u, std::min(requested, kMaxThreads));
+        worker_count_ = std::min(requested, kMaxThreads);
         if (worker_count_ <= 1u) return;
         workers_.reserve(worker_count_ - 1u);
         for (unsigned index = 1u; index < worker_count_; ++index)
@@ -458,7 +491,7 @@ private:
 
     ~RowWorkerPool() {
         stopping_.store(true, std::memory_order_release);
-        generation_.fetch_add(1u, std::memory_order_release);
+        generation_.fetch_add(kGenerationStep, std::memory_order_release);
         generation_.notify_all();
         for (std::thread &worker : workers_)
             if (worker.joinable()) worker.join();
@@ -494,9 +527,7 @@ private:
                     raster_cpu_relax();
                     continue;
                 }
-                parked_.fetch_add(1u, std::memory_order_release);
                 generation_.wait(seen, std::memory_order_acquire);
-                parked_.fetch_sub(1u, std::memory_order_release);
                 spins = 0u;
             }
             if (stopping_.load(std::memory_order_acquire)) return;
@@ -504,7 +535,7 @@ private:
 
             // More chunks than participants balance triangular scanline work:
             // middle rows often contain far more covered pixels than edge rows.
-            if (worker_index < active_participants_) {
+            if (worker_index < (seen & kParticipantMask)) {
                 run_available_chunks(worker_index);
                 if (pending_.fetch_sub(1u, std::memory_order_acq_rel) == 1u)
                     pending_.notify_one();
@@ -522,9 +553,7 @@ private:
     BodyInvoke body_invoke_{};
     std::atomic<unsigned> next_chunk_{};
     std::atomic<unsigned> pending_{};
-    std::atomic<unsigned> parked_{};
     unsigned chunk_count_{};
-    unsigned active_participants_{};
     std::int32_t range_first_{};
     std::int32_t rows_per_chunk_{};
     std::int32_t remainder_{};
@@ -697,6 +726,9 @@ void record_screen_vertex(GeRenderStats &stats, const Vertex &vertex) noexcept {
 // Opt-in format census. Counts work at draw granularity; never times vertices.
 struct VertexCensus {
     std::uint64_t draws{}, input{}, packed{}, raw_gpu{}, model_cpu{}, legacy{};
+    std::uint64_t packed_skin_vertices{};
+    std::uint64_t parallel_draws{}, parallel_vertices{};
+    std::uint64_t fast_model_ns{}, generic_model_ns{};
 };
 std::unordered_map<std::uint32_t, VertexCensus> vertex_census;
 bool vertex_census_enabled() noexcept {
@@ -1151,7 +1183,8 @@ Color morph_color(const psprecomp::GuestMemory &memory, std::uint32_t address,
 std::array<float, 12> compute_skin_matrix(const psprecomp::GuestMemory &memory,
                                           std::uint32_t address,
                                           const VertexLayout &layout,
-                                          const GeTransformState &transform) {
+                                          const GeTransformState &transform,
+                                          const std::uint8_t *raw_weights = nullptr) {
     std::array<float, 12> skin{};
     if (layout.weight_type == 0u) {
         skin[0] = skin[4] = skin[8] = 1.0f;
@@ -1161,7 +1194,10 @@ std::array<float, 12> compute_skin_matrix(const psprecomp::GuestMemory &memory,
     for (std::uint32_t bone = 0u; bone < layout.weight_count; ++bone) {
         float weight = 0.0f;
         switch (layout.weight_type) {
-        case 1u: weight = memory.aot_load8(address + layout.weight_offset + bone) * (1.0f / 128.0f); break;
+        case 1u:
+            weight = (raw_weights != nullptr ? raw_weights[bone]
+                : memory.aot_load8(address + layout.weight_offset + bone)) * (1.0f / 128.0f);
+            break;
         case 2u: weight = memory.aot_load16(address + layout.weight_offset + bone * 2u) * (1.0f / 32768.0f); break;
         case 3u: weight = std::bit_cast<float>(memory.aot_load32(address + layout.weight_offset + bone * 4u)); break;
         }
@@ -1233,7 +1269,8 @@ struct PreparedLighting {
 };
 
 PreparedLighting prepare_lighting(bool has_vertex_color,
-                                  const std::array<std::uint32_t, 256> &commands) {
+                                  const std::array<std::uint32_t, 256> &commands,
+                                  float night_weight) {
     PreparedLighting state{};
     state.enabled = (data24(commands[0x17u]) & 1u) != 0u;
     if (!state.enabled) return state;
@@ -1246,6 +1283,13 @@ PreparedLighting prepare_lighting(bool has_vertex_color,
     state.emissive = rgb_command(commands[0x54u], 0.0f);
     const float ambient_alpha = static_cast<float>(data24(commands[0x5Du]) & 0xFFu) / 255.0f;
     state.global_ambient = rgb_command(commands[0x5Cu], ambient_alpha);
+    const float ambient_peak = std::max(state.global_ambient.r,
+        std::max(state.global_ambient.g, state.global_ambient.b));
+    const float ambient_lift = 0.16f * std::clamp(night_weight, 0.0f, 1.0f) *
+        std::max(0.0f, 1.0f - ambient_peak);
+    state.global_ambient.r += ambient_lift;
+    state.global_ambient.g += ambient_lift;
+    state.global_ambient.b += ambient_lift;
     const float exponent = decode_float24(data24(commands[0x5Bu]));
     state.specular_exponent = (!std::isfinite(exponent) || exponent < 0.0f) ? 0.0f : exponent;
 
@@ -1411,7 +1455,8 @@ GeGpuModelState build_gpu_model_state(const VertexLayout &layout, const GeTransf
 Color apply_lighting(Color input, bool has_vertex_color, Vec3 world_position,
                      Vec3 world_normal, const std::array<std::uint32_t, 256> &commands) {
     return apply_prepared_lighting(input, world_position, world_normal,
-                                   prepare_lighting(has_vertex_color, commands));
+        prepare_lighting(has_vertex_color, commands,
+            g_night_visibility_weight.load(std::memory_order_relaxed)));
 }
 
 // Stage 45.5: collapse the complete PSP lighting equation into
@@ -1476,7 +1521,8 @@ bool decode_vertex(const psprecomp::GuestMemory &memory, std::uint32_t address,
                    const VertexLayout &layout,
                    const std::array<std::uint32_t, 256> &commands,
                    const GeTransformState &transform,
-                   Vertex &vertex, std::string &error) {
+                   Vertex &vertex, std::string &error,
+                   const PreparedLighting *lighting = nullptr) {
     if (!memory.contains(address, layout.stride)) {
         error = "GE vertex lies outside guest memory at " + psprecomp::hex32(address);
         return false;
@@ -1569,8 +1615,10 @@ bool decode_vertex(const psprecomp::GuestMemory &memory, std::uint32_t address,
         world_normal = transform_normal_4x3(transform.world, model_normal);
         if ((data24(commands[0x51u]) & 1u) != 0u) world_normal = world_normal * -1.0f;
         world_normal = normalized_or_001(world_normal);
-        vertex.color = apply_lighting(vertex.color, layout.color_type >= 4u, world_position,
-                                      world_normal, commands);
+        vertex.color = lighting
+            ? apply_prepared_lighting(vertex.color, world_position, world_normal, *lighting)
+            : apply_lighting(vertex.color, layout.color_type >= 4u, world_position,
+                             world_normal, commands);
     }
 
     const Vec3 view = transform_4x3(transform.view, world_position);
@@ -1634,69 +1682,66 @@ bool decode_vertex(const psprecomp::GuestMemory &memory, std::uint32_t address,
     return true;
 }
 
-bool decode_vertex_0115_fast(const psprecomp::GuestMemory &memory, std::uint32_t address,
-                             const VertexLayout &layout,
-                             const std::array<std::uint32_t, 256> &commands,
-                             const GeTransformState &transform,
-                             Vertex &vertex, std::string &error) {
-    // VCS city geometry is overwhelmingly vtype 0x000115:
-    // u8 UV, 5551 colour, no normal/weights, s16 XYZ, one morph. Avoid the
-    // generic format switches and unused normal/skinning branches for this exact
-    // layout while keeping the same transforms, fog and UV scale/offset.
-    if (!memory.contains(address, layout.stride)) {
-        error = "GE vertex lies outside guest memory at " + psprecomp::hex32(address);
-        return false;
-    }
-    vertex.u = static_cast<float>(memory.aot_load8(address + layout.tc_offset)) * (1.0f / 128.0f);
-    vertex.v = static_cast<float>(memory.aot_load8(address + layout.tc_offset + 1u)) * (1.0f / 128.0f);
-    vertex.color = unpack16(memory.aot_load16(address + layout.color_offset), 1u);
-    const Vec3 model_position{
-        signed_normalized16(memory.aot_load16(address + layout.position_offset)),
-        signed_normalized16(memory.aot_load16(address + layout.position_offset + 2u)),
-        signed_normalized16(memory.aot_load16(address + layout.position_offset + 4u)),
-    };
-    const Vec3 world_position = transform_4x3(transform.world, model_position);
-    const Vec3 view = transform_4x3(transform.view, world_position);
-    if ((data24(commands[0x1Fu]) & 1u) != 0u) {
-        const float fog_end = decode_float24(data24(commands[0xCDu]));
-        const float fog_slope = decode_float24(data24(commands[0xCEu]));
-        const float fog = (view.z + fog_end) * fog_slope;
-        vertex.fog_factor = std::isfinite(fog) ? std::clamp(fog, 0.0f, 1.0f) : 1.0f;
-    } else {
-        vertex.fog_factor = 1.0f;
-    }
-    const Vec4 clip = transform_4x4(transform.projection, view);
-    // See decode_vertex(): widescreen is already in transform.projection.
-    vertex.x = clip.x;
-    vertex.y = clip.y;
-    vertex.z = clip.z;
-    vertex.w = clip.w;
-    vertex.inv_w = 0.0f;
-    vertex.q = 1.0f;
+std::uint16_t load_le16(const std::uint8_t *p) noexcept;
 
-    const std::uint32_t texture_size = data24(commands[0xB8u]);
-    const float texture_width = static_cast<float>(1u << (texture_size & 0xFu));
-    const float texture_height = static_cast<float>(1u << ((texture_size >> 8u) & 0xFu));
-    const float scale_u = decode_float24(data24(commands[0x48u]));
-    const float scale_v = decode_float24(data24(commands[0x49u]));
-    const float offset_u = decode_float24(data24(commands[0x4Au]));
-    const float offset_v = decode_float24(data24(commands[0x4Bu]));
-    vertex.u = (vertex.u * scale_u + offset_u) * texture_width;
-    vertex.v = (vertex.v * scale_v + offset_v) * texture_height;
-    return true;
-}
+struct Legacy0115State {
+    float texture_width, texture_height;
+    float scale_u, scale_v, offset_u, offset_v;
+    bool fog_enabled;
+    float fog_end, fog_slope;
+    Vec3 world_normal{};
 
-bool decode_vertex_optimized(const psprecomp::GuestMemory &memory, std::uint32_t address,
-                             const VertexLayout &layout,
-                             const std::array<std::uint32_t, 256> &commands,
-                             const GeTransformState &transform,
-                             Vertex &vertex, std::string &error) {
-    const std::uint32_t uv_mode = data24(commands[0xC0u]) & 3u;
-    if (layout.type == 0x000115u && !layout.through &&
-        (data24(commands[0x17u]) & 1u) == 0u && (uv_mode == 0u || uv_mode == 3u))
-        return decode_vertex_0115_fast(memory, address, layout, commands, transform, vertex, error);
-    return decode_vertex(memory, address, layout, commands, transform, vertex, error);
-}
+    Legacy0115State(const std::array<std::uint32_t, 256> &commands,
+                    const GeTransformState &transform, bool lit) noexcept {
+        const std::uint32_t texture_size = data24(commands[0xB8u]);
+        texture_width = static_cast<float>(1u << (texture_size & 0xFu));
+        texture_height = static_cast<float>(1u << ((texture_size >> 8u) & 0xFu));
+        scale_u = decode_float24(data24(commands[0x48u]));
+        scale_v = decode_float24(data24(commands[0x49u]));
+        offset_u = decode_float24(data24(commands[0x4Au]));
+        offset_v = decode_float24(data24(commands[0x4Bu]));
+        fog_enabled = (data24(commands[0x1Fu]) & 1u) != 0u;
+        fog_end = decode_float24(data24(commands[0xCDu]));
+        fog_slope = decode_float24(data24(commands[0xCEu]));
+        if (lit) {
+            // No stored normal. Keep both normalizations performed by
+            // decode_vertex and apply_prepared_lighting, once per draw.
+            world_normal = transform_normal_4x3(transform.world, Vec3{0.0f, 0.0f, 1.0f});
+            if ((data24(commands[0x51u]) & 1u) != 0u) world_normal = world_normal * -1.0f;
+            world_normal = normalized_or_001(normalized_or_001(world_normal));
+        }
+    }
+
+    void decode(const std::uint8_t *raw, const GeTransformState &transform,
+                const PreparedLighting *lighting, Vertex &vertex) const {
+        // 10-byte record: u8 UV, RGBA5551, signed 16-bit XYZ.
+        const float u = static_cast<float>(raw[0]) * (1.0f / 128.0f);
+        const float v = static_cast<float>(raw[1]) * (1.0f / 128.0f);
+        vertex.color = unpack16(load_le16(raw + 2), 1u);
+        const Vec3 model_position{
+            signed_normalized16(load_le16(raw + 4)),
+            signed_normalized16(load_le16(raw + 6)),
+            signed_normalized16(load_le16(raw + 8)),
+        };
+        const Vec3 world_position = transform_4x3(transform.world, model_position);
+        if (lighting)
+            vertex.color = apply_prepared_lighting(vertex.color, world_position, world_normal,
+                                                   *lighting, true);
+        const Vec3 view = transform_4x3(transform.view, world_position);
+        if (fog_enabled) {
+            const float fog = (view.z + fog_end) * fog_slope;
+            vertex.fog_factor = std::isfinite(fog) ? std::clamp(fog, 0.0f, 1.0f) : 1.0f;
+        }
+        const Vec4 clip = transform_4x4(transform.projection, view);
+        vertex.x = clip.x;
+        vertex.y = clip.y;
+        vertex.z = clip.z;
+        vertex.w = clip.w;
+        vertex.inv_w = 0.0f;
+        vertex.u = (u * scale_u + offset_u) * texture_width;
+        vertex.v = (v * scale_v + offset_v) * texture_height;
+    }
+};
 
 
 bool decode_model_vertex_0115_for_gpu_fast(
@@ -1780,7 +1825,8 @@ bool decode_model_vertex_for_gpu(const psprecomp::GuestMemory &memory,
                                  const PreparedLighting *prepared_lighting,
                                  std::uint32_t uv_generation,
                                  GeGpuVertex &vertex,
-                                 std::string &error) {
+                                 std::string &error,
+                                 const std::uint8_t *packed_skin = nullptr) {
     // The common VCS city vertex format does not need the generic decoder at
     // all when UV generation is direct. Keep lighting support so the same
     // specialization covers lit and unlit opaque world geometry.
@@ -1790,14 +1836,17 @@ bool decode_model_vertex_for_gpu(const psprecomp::GuestMemory &memory,
             prepared_lighting, vertex, error);
     }
 
-    if (!memory.contains(address, layout.stride)) {
+    if (packed_skin == nullptr && !memory.contains(address, layout.stride)) {
         error = "GE hardware-transform vertex lies outside guest memory at " +
             psprecomp::hex32(address);
         return false;
     }
 
     float u = 0.0f, v = 0.0f;
-    if (layout.morph_count == 1u) {
+    if (packed_skin != nullptr) {
+        u = static_cast<float>(packed_skin[layout.tc_offset]) * (1.0f / 128.0f);
+        v = static_cast<float>(packed_skin[layout.tc_offset + 1u]) * (1.0f / 128.0f);
+    } else if (layout.morph_count == 1u) {
         read_texcoord(memory, address + layout.tc_offset, layout.tc_type, false, u, v);
     } else {
         for (std::uint32_t morph = 0u; morph < layout.morph_count; ++morph) {
@@ -1811,7 +1860,15 @@ bool decode_model_vertex_for_gpu(const psprecomp::GuestMemory &memory,
 
     const Color color = morph_color(memory, address, layout, transform, commands);
     Vec3 model_position{};
-    if (layout.morph_count == 1u) {
+    if (packed_skin != nullptr) {
+        const auto read_position = [packed_skin](std::uint32_t offset) {
+            return signed_normalized16(static_cast<std::uint16_t>(
+                packed_skin[offset] | (static_cast<unsigned>(packed_skin[offset + 1u]) << 8u)));
+        };
+        model_position = {read_position(layout.position_offset),
+                          read_position(layout.position_offset + 2u),
+                          read_position(layout.position_offset + 4u)};
+    } else if (layout.morph_count == 1u) {
         model_position = read_vector3(memory, address + layout.position_offset,
                                       layout.position_type);
     } else {
@@ -1826,12 +1883,19 @@ bool decode_model_vertex_for_gpu(const psprecomp::GuestMemory &memory,
     const bool model_normal_needed = lighting_enabled || uv_generation == 2u ||
         (uv_generation == 1u && uv_generation_source >= 2u);
     Vec3 model_normal{0.0f, 0.0f, 1.0f};
-    if (model_normal_needed && layout.normal_type != 0u)
-        model_normal = read_vector3(memory, address + layout.normal_offset,
-                                    layout.normal_type);
+    if (model_normal_needed && layout.normal_type != 0u) {
+        if (packed_skin != nullptr) {
+            const auto *normal = packed_skin + layout.normal_offset;
+            model_normal = {signed_normalized8(normal[0]), signed_normalized8(normal[1]),
+                            signed_normalized8(normal[2])};
+        } else {
+            model_normal = read_vector3(memory, address + layout.normal_offset, layout.normal_type);
+        }
+    }
 
     if (layout.weight_type != 0u) {
-        const std::array<float, 12> skin = compute_skin_matrix(memory, address, layout, transform);
+        const auto *raw_weights = packed_skin != nullptr ? packed_skin + layout.weight_offset : nullptr;
+        const std::array<float, 12> skin = compute_skin_matrix(memory, address, layout, transform, raw_weights);
         model_position = transform_4x3(skin, model_position);
         if (model_normal_needed)
             model_normal = transform_normal_4x3(skin, model_normal);
@@ -3141,34 +3205,25 @@ struct ClipPolygon {
     std::size_t size{};
 };
 
-bool vertex_inside_all_planes(const Vertex &vertex, std::uint32_t plane_count) noexcept {
-    for (std::uint32_t plane = 0u; plane < plane_count; ++plane)
-        if (clip_distance(vertex, plane) < 0.0f) return false;
-    return true;
+unsigned outside_planes(const Vertex &v, bool depth) noexcept {
+#if PSPRECOMP_GE_X86_SIMD
+    const auto xyz = _mm_set_ps(0.0f, v.z, v.y, v.x);
+    const auto w = _mm_set1_ps(v.w);
+    const auto zero = _mm_setzero_ps();
+    const unsigned lower = _mm_movemask_ps(_mm_cmplt_ps(_mm_add_ps(w, xyz), zero));
+    const unsigned upper = _mm_movemask_ps(_mm_cmplt_ps(_mm_sub_ps(w, xyz), zero));
+    return (lower | (upper << 4)) & (depth ? 0x77u : 0x33u);
+#else
+    unsigned mask = 0;
+    for (unsigned i = 0; i < (depth ? 6u : 4u); ++i)
+        if (clip_distance(v, i) < 0.0f) mask |= 1u << i;
+    return mask;
+#endif
 }
 
-void clip_triangle(const Vertex &a, const Vertex &b, const Vertex &c,
-                   bool depth_clip_enabled, ClipPolygon &result) {
+void clip_crossing_triangle(const Vertex &a, const Vertex &b, const Vertex &c,
+                            bool depth_clip_enabled, ClipPolygon &result) {
     const std::uint32_t plane_count = depth_clip_enabled ? 6u : 4u;
-
-    // Trivial accept.  Nearly every triangle in a VCS frame lies completely
-    // inside the frustum, and for those the Sutherland-Hodgman loop below
-    // reproduces a, b, c in the original order: no edge crosses a plane, so no
-    // vertex is dropped and none is interpolated.  Returning them directly is
-    // therefore bit-identical, and it skips default-initializing the two
-    // 16-vertex working polygons -- 1.4 KB of stores per triangle, paid roughly
-    // 25000 times per frame before any clipping work happened.  A NaN
-    // coordinate fails the >= 0 test and falls through to the general path,
-    // exactly as it did before.
-    if (vertex_inside_all_planes(a, plane_count) &&
-        vertex_inside_all_planes(b, plane_count) &&
-        vertex_inside_all_planes(c, plane_count)) {
-        result.vertices[0] = a;
-        result.vertices[1] = b;
-        result.vertices[2] = c;
-        result.size = 3u;
-        return;
-    }
 
     // Scratch for the clipped minority.  The GE list runs on one thread; the
     // raster worker pool never reaches this function, and thread_local keeps
@@ -3677,11 +3732,20 @@ void append_prepared_triangles(const std::array<std::uint32_t, 256> &commands,
     }
 
     const bool depth_clip_enabled = (data24(commands[0x1Cu]) & 1u) != 0u;
-    // Same reason as the scratch inside clip_triangle: a plain local would
-    // default-initialize 16 vertices on every triangle just to have the first
-    // three overwritten.
+    const auto ma = outside_planes(a, depth_clip_enabled);
+    const auto mb = outside_planes(b, depth_clip_enabled);
+    const auto mc = outside_planes(c, depth_clip_enabled);
+    if (ma & mb & mc) return;
+    if ((ma | mb | mc) == 0u) {
+        // The common case needs no polygon scratch or thread-local lookup.
+        Vertex va = a, vb = b, vc = c;
+        if (viewport_transform(va, commands) && viewport_transform(vb, commands) &&
+            viewport_transform(vc, commands))
+            emplace_prepared(va, vb, vc);
+        return;
+    }
     static thread_local ClipPolygon polygon;
-    clip_triangle(a, b, c, depth_clip_enabled, polygon);
+    clip_crossing_triangle(a, b, c, depth_clip_enabled, polygon);
     if (polygon.size < 3u) return;
     for (std::size_t index = 0u; index < polygon.size; ++index)
         if (!viewport_transform(polygon.vertices[index], commands)) return;
@@ -4045,6 +4109,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                          std::uint64_t camera_state_revision,
                          std::uint64_t lighting_state_revision,
                          bool collect_diagnostic_stats) {
+    PhaseTimer primitive_timer(g_ge_primitive_ns);
     GeRenderStatsCollectionScope stats_scope(collect_diagnostic_stats);
     stats.next_vertex_address = vertex_address;
     stats.next_index_address = index_address;
@@ -4233,7 +4298,9 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             }
             ge_gpu_backend_observe_camera(transform.view, transform.projection,
                                           cloud_viewport, cloud_camera_position,
-                                          gpu_draw, count);
+                                          gpu_draw, count,
+                                          {decode_float24(data24(commands[0x44u])),
+                                           decode_float24(data24(commands[0x47u]))});
         }
         if (!gpu_draw.clear_mode && primitive >= 3u && primitive <= 6u)
             fps_overlay_observe_draw(gpu_draw, count);
@@ -4299,12 +4366,38 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         std::vector<std::byte> decoded;
         auto upload_width = gpu_draw.texture_width, upload_height = gpu_draw.texture_height;
         std::uint32_t upload_levels = 1;
-        // A replacement already contains a complete, cached HD mip chain. Do
-        // this lookup before allocating/decoding the PSP pixels it supersedes.
-        const bool replaced = !framebuffer_feedback && replace_texture(
-            memory, commands, gpu_draw, upload_width, upload_height, upload_levels, decoded);
-        bool all = true;
-        if (!replaced) {
+        PhaseTimer lookup_timer(g_ge_texture_lookup_ns);
+        const auto pending_id = ge_gpu_backend_pending_texture_replacement(gpu_draw);
+        const auto replacement = framebuffer_feedback ? TextureReplacement{}
+            : (pending_id ? find_texture_replacement(pending_id) : find_texture_replacement(memory, commands, gpu_draw));
+        lookup_timer.finish();
+        const auto submit_texture = [&](std::uint32_t width, std::uint32_t height, std::uint32_t levels) {
+            PhaseTimer submit_timer(g_ge_texture_submit_ns);
+            return ge_gpu_backend_upload_decoded_texture_chain_packed(
+                gpu_draw, width, height, levels, std::move(decoded));
+        };
+        bool uploaded = false;
+        if (replacement) {
+            gpu_draw.texture_replacement_id = replacement.id;
+            uploaded = ge_gpu_backend_adopt_shared_texture(gpu_draw);
+            if (!uploaded && ge_gpu_backend_try_texture_replacement(replacement.pixels.size())) {
+#if defined(VCS_GE_DX12)
+                PhaseTimer submit_timer(g_ge_texture_submit_ns);
+                uploaded = dx12_upload_replacement(gpu_draw, replacement);
+#else
+                {
+                    PhaseTimer decode_timer(g_ge_texture_decode_ns);
+                    decoded.assign(replacement.pixels.begin(), replacement.pixels.end());
+                }
+                uploaded = submit_texture(replacement.width, replacement.height, replacement.levels);
+#endif
+            }
+            if (!uploaded) gpu_draw.texture_replacement_id = 0u;
+        }
+        const bool retry_replacement = !uploaded && (replacement.loading() || replacement);
+        if (!uploaded && !(retry_replacement && ge_gpu_backend_retry_texture_replacement(gpu_draw, replacement.id))) {
+            PhaseTimer decode_timer(g_ge_texture_decode_ns);
+            bool all = true;
             const bool generate_mips = !framebuffer_feedback && !gpu_draw.through &&
                 vcs_configuration().rendering.mipmapping == MipmapMode::On;
             const std::uint32_t level_count = framebuffer_feedback || generate_mips ? 1u :
@@ -4341,12 +4434,13 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             upload_levels = level_count;
             if (all && generate_mips)
                 generate_graphics_mipmaps(decoded, upload_width, upload_height, upload_levels);
-        }
-        if (all) {
-            (void)ge_gpu_backend_upload_decoded_texture_chain_packed(
-                gpu_draw, upload_width, upload_height, upload_levels, std::move(decoded));
-        } else {
-            (void)ge_gpu_backend_upload_decoded_texture(gpu_draw, 0u, 0u, {});
+            decode_timer.finish();
+            if (all && !decoded.empty()) {
+                if (submit_texture(upload_width, upload_height, upload_levels) && retry_replacement)
+                    ge_gpu_backend_retry_texture_replacement(gpu_draw, replacement.id);
+            } else if (!all) {
+                (void)ge_gpu_backend_upload_decoded_texture(gpu_draw, 0u, 0u, {});
+            }
         }
     }
 
@@ -4393,20 +4487,25 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             struct LightingCache {
                 std::uint64_t revision{};
                 bool has_vertex_color{};
+                float night_weight{};
                 bool valid{};
                 PreparedLighting state{};
             };
             static thread_local LightingCache lighting_cache;
             const bool has_vertex_color = layout.color_type >= 4u;
+            const float night_weight =
+                g_night_visibility_weight.load(std::memory_order_relaxed);
             if (lighting_state_revision != 0u && lighting_cache.valid &&
                 lighting_cache.revision == lighting_state_revision &&
-                lighting_cache.has_vertex_color == has_vertex_color) {
+                lighting_cache.has_vertex_color == has_vertex_color &&
+                lighting_cache.night_weight == night_weight) {
                 prepared_lighting = lighting_cache.state;
             } else {
-                prepared_lighting = prepare_lighting(has_vertex_color, commands);
+                prepared_lighting = prepare_lighting(has_vertex_color, commands, night_weight);
                 if (lighting_state_revision != 0u) {
                     lighting_cache.revision = lighting_state_revision;
                     lighting_cache.has_vertex_color = has_vertex_color;
+                    lighting_cache.night_weight = night_weight;
                     lighting_cache.state = prepared_lighting;
                     lighting_cache.valid = true;
                 }
@@ -4437,7 +4536,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         std::uint32_t contiguous_count = indexed ? 0u : count;
 
         {
-        PhaseTimer vertex_timer(g_ge_vertex_decode_ns);
+        PhaseTimer index_timer(g_ge_model_index_ns);
         if (indexed) {
             occurrence_indices.resize(count);
             const IndexStreamReader draw_indices =
@@ -4638,39 +4737,63 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
         // Fallback for lit/skinned/morphed/sparse/debug draws and for any backend
         // that does not implement the packed 0x0115 stream.
         if (census) census->model_cpu += decode_count;
+        static const bool packed_skin_enabled = [] {
+            const char *value = std::getenv("PSPRECOMP_GE_PACKED_SKIN_VERTEX");
+            return value != nullptr && std::strcmp(value, "1") == 0;
+        }();
+        // 0x01c321 is the one-morph layout with eight byte weights, byte UV
+        // and normals, and short XYZ. The span includes all vertex padding.
+        constexpr std::uint32_t kPackedSkinType = 0x01c321u;
+        const auto *packed_skin_span = packed_skin_enabled && layout.type == kPackedSkinType
+            ? contiguous_raw : nullptr;
+        if (census && packed_skin_span != nullptr) census->packed_skin_vertices += decode_count;
         decoded_vertices.resize(decode_count);
+        // Resolve thread-local storage on the submitting thread. Workers read
+        // its indices and each writes a disjoint range of its output.
+        const auto *const decode_indices = unique_indices.data();
+        auto *const decode_output = decoded_vertices.data();
         {
-        PhaseTimer vertex_timer(g_ge_vertex_decode_ns);
-        const auto decode_one = [&](std::size_t i, std::string &decode_error) -> bool {
+        PhaseTimer vertex_timer(g_ge_model_vertex_ns, census == nullptr ? nullptr :
+            fast_0115_raw != nullptr ? &census->fast_model_ns : &census->generic_model_ns);
+        const auto decode_one = [&, decode_indices, decode_output](std::size_t i,
+                                                                   std::string &decode_error) -> bool {
             const std::uint32_t index = contiguous_decode
-                ? contiguous_first + static_cast<std::uint32_t>(i) : unique_indices[i];
+                ? contiguous_first + static_cast<std::uint32_t>(i) : decode_indices[i];
             if (fast_0115_raw != nullptr) {
                 return decode_model_vertex_0115_for_gpu_fast(
                     memory, vertex_address + index * layout.stride, layout, transform, commands,
                     cpu_lighting_effective, cpu_lighting_effective ? &prepared_lighting : nullptr,
-                    decoded_vertices[i], decode_error,
+                    decode_output[i], decode_error,
                     fast_0115_raw + i * static_cast<std::size_t>(layout.stride),
                     fast_0115_world_normal_ptr);
             }
+            const auto *packed_skin = packed_skin_span != nullptr
+                ? packed_skin_span + i * static_cast<std::size_t>(layout.stride) : nullptr;
             return decode_model_vertex_for_gpu(memory, vertex_address + index * layout.stride,
                                                layout, transform, commands,
                                                cpu_lighting_effective,
                                                cpu_lighting_effective ? &prepared_lighting : nullptr,
-                                               uv_generation, decoded_vertices[i], decode_error);
+                                               uv_generation, decode_output[i], decode_error, packed_skin);
         };
 
         RowWorkerPool &decode_pool = RowWorkerPool::instance();
         const bool expensive_vertex = cpu_lighting_effective || layout.weight_type != 0u;
-        const bool parallel_decode = parallel_vertex_decode_enabled() &&
-            decode_pool.worker_count() > 1u && decode_count >=
+        const unsigned participant_limit = parallel_vertex_decode_enabled()
+            ? std::min(decode_pool.worker_count(), parallel_vertex_decode_max_participants())
+            : 1u;
+        const bool parallel_decode = participant_limit > 1u && decode_count > 1u && decode_count >=
                 parallel_vertex_decode_threshold(expensive_vertex) &&
             decode_count <= static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
         if (parallel_decode) {
+            if (census) {
+                ++census->parallel_draws;
+                census->parallel_vertices += decode_count;
+            }
             std::atomic<bool> decode_failed{false};
             std::array<std::string, RowWorkerPool::kMaxThreads> decode_errors{};
             const std::size_t vertices_per_participant = expensive_vertex ? 64u : 128u;
             const unsigned useful_participants = std::max(2u, std::min<unsigned>(
-                std::min(decode_pool.worker_count(), parallel_vertex_decode_max_participants()),
+                participant_limit,
                 static_cast<unsigned>((decode_count + vertices_per_participant - 1u) /
                                       vertices_per_participant)));
             decode_pool.run(0, static_cast<std::int32_t>(decode_count - 1u),
@@ -4739,21 +4862,22 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             for (GeGpuVertex &vertex : decoded_vertices)
                 vertex = finalize_vertex(vertex);
 
-            // The most common model path -- non-indexed PSP TRIANGLES -- is
-            // already an exact triangle stream. Do not manufacture and upload
-            // 0,1,2,3,... uint32 indices merely to call vkCmdDrawIndexed. An
-            // empty index span tells the backend to merge/submit it with vkCmdDraw.
-            if (direct_nonindexed_gpu_draw_enabled() &&
-                !indexed && primitive == 3u && (count % 3u) == 0u &&
+            // A non-indexed triangle list can be submitted in its original vertex order.
+            if (!indexed && primitive == 3u && (count % 3u) == 0u &&
                 decoded_vertices.size() == count) {
-                if (collect_diagnostic_stats) stats.triangles += count / 3u;
-                {
-                    PhaseTimer accumulate_timer(g_ge_gpu_accumulate_ns);
-                    ge_gpu_backend_accumulate_hardware_triangles(
-                        effective_draw, hw, decoded_vertices, {});
+                const bool measure = ge_phase_diag_enabled();
+                if (measure) g_ge_direct_model_triangle_vertices_eligible += count;
+                if (direct_nonindexed_gpu_draw_enabled()) {
+                    if (measure) g_ge_direct_model_triangle_vertices_selected += count;
+                    if (collect_diagnostic_stats) stats.triangles += count / 3u;
+                    {
+                        PhaseTimer accumulate_timer(g_ge_gpu_accumulate_ns);
+                        ge_gpu_backend_accumulate_hardware_triangles(
+                            effective_draw, hw, decoded_vertices, {});
+                    }
+                    advance_stream();
+                    return true;
                 }
-                advance_stream();
-                return true;
             }
         }
         const auto occurrence_index = [&](std::size_t i) -> std::uint32_t {
@@ -4784,6 +4908,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
             if (collect_diagnostic_stats) ++stats.triangles;
         };
 
+        PhaseTimer emit_timer(g_ge_triangle_emit_ns);
         const std::size_t triangle_count = primitive == 3u ? count / 3u
             : (count > 2u ? count - 2u : 0u);
         triangle_indices.reserve(triangle_count * 3u);
@@ -4806,6 +4931,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                 emit_triangle(occurrence_index(0u), occurrence_index(i),
                               occurrence_index(i + 1u));
         }
+        emit_timer.finish();
 
         {
             PhaseTimer accumulate_timer(g_ge_gpu_accumulate_ns);
@@ -4827,7 +4953,7 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
     // Legacy/through/software paths really do consume FragmentSetup.  Resolve
     // and bind it only after the hardware-transform early return above.
     FragmentSetup setup = make_fragment_setup_cached(commands);
-    {
+    if (!gpu_only_triangle_path || primitive < 3u || primitive > 5u) {
         PhaseTimer bind_timer(g_ge_draw_setup_ns);
         bind_fragment_buffers(setup, memory, commands);
     }
@@ -4838,19 +4964,64 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
     if (census) census->legacy += count;
     static thread_local std::vector<Vertex> vertices;
     {
-        PhaseTimer vertex_timer(g_ge_vertex_decode_ns);
+        PhaseTimer vertex_timer(g_ge_legacy_vertex_ns);
         vertices.clear();
         vertices.reserve(count);
         const IndexStreamReader draw_indices =
             make_index_reader(memory, index_address, layout.index_type, count);
-        for (std::uint32_t i = 0u; i < count; ++i) {
-            const std::uint32_t index = draw_indices(i);
-            Vertex vertex{};
-            if (!decode_vertex_optimized(memory, vertex_address + index * layout.stride, layout,
-                                         commands, transform, vertex, error)) return false;
+        const PreparedLighting prepared = lighting_on && !layout.through
+            ? prepare_lighting(layout.color_type >= 4u, commands,
+                g_night_visibility_weight.load(std::memory_order_relaxed)) : PreparedLighting{};
+        const PreparedLighting *lighting = prepared.enabled ? &prepared : nullptr;
+        const auto record = [&](const Vertex &vertex) {
             record_clip_vertex(stats, vertex);
             if (layout.through) record_screen_vertex(stats, vertex);
-            vertices.push_back(vertex);
+        };
+        const auto decode_stream = [&](auto decode) {
+            if (isize == 0u) {
+                for (std::uint32_t i = 0u; i < count; ++i) {
+                    Vertex &vertex = vertices.emplace_back();
+                    if (!decode(i, vertex)) return false;
+                    record(vertex);
+                }
+                return true;
+            }
+            // Cache one-based occurrences within this PRIM only. A full index
+            // comparison keeps sparse 16/32-bit streams correct on collisions.
+            struct Slot { std::uint32_t index, occurrence; };
+            std::array<Slot, 256> cache{};
+            for (std::uint32_t i = 0u; i < count; ++i) {
+                const std::uint32_t index = draw_indices(i);
+                Slot &slot = cache[index & 255u];
+                if (slot.occurrence && slot.index == index) {
+                    vertices.push_back(vertices[slot.occurrence - 1u]);
+                } else {
+                    if (!decode(index, vertices.emplace_back())) return false;
+                    slot = {index, i + 1u};
+                }
+                record(vertices.back());
+            }
+            return true;
+        };
+        const auto generic = [&](std::uint32_t index, Vertex &vertex) {
+            return decode_vertex(memory, vertex_address + index * layout.stride, layout,
+                                 commands, transform, vertex, error, lighting);
+        };
+        const std::uint32_t uv_mode = data24(commands[0xC0u]) & 3u;
+        if (is_packed_0115_layout(layout) && layout.stride == 10u &&
+            (uv_mode == 0u || uv_mode == 3u)) {
+            const Legacy0115State state(commands, transform, lighting_on);
+            const auto *span = memory.raw_pointer(vertex_address, count * layout.stride);
+            if (!decode_stream([&](std::uint32_t index, Vertex &vertex) {
+                const auto *raw = span && index < count ? span + index * layout.stride
+                    : memory.raw_pointer(vertex_address + index * layout.stride, layout.stride);
+                // A legal guest vertex can wrap around the end of mirrored VRAM.
+                if (!raw) return generic(index, vertex);
+                state.decode(raw, transform, lighting, vertex);
+                return true;
+            })) return false;
+        } else if (!decode_stream(generic)) {
+            return false;
         }
     }
 
@@ -5061,19 +5232,35 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
 GePhaseTotals ge_phase_totals() noexcept {
     return GePhaseTotals{
         g_ge_pixel_ns, g_ge_triangle_count,
-        g_ge_draw_setup_ns, g_ge_texture_upload_ns, g_ge_vertex_decode_ns,
+        g_ge_draw_setup_ns, g_ge_texture_upload_ns,
+        g_ge_model_index_ns + g_ge_model_vertex_ns + g_ge_legacy_vertex_ns,
         g_ge_gpu_stage_ns, g_ge_triangle_prep_ns, g_ge_gpu_accumulate_ns,
         g_ge_primitive_count, g_ge_vertex_count,
+        g_ge_texture_lookup_ns, g_ge_texture_decode_ns, g_ge_texture_submit_ns,
+        g_ge_model_index_ns, g_ge_model_vertex_ns, g_ge_legacy_vertex_ns,
+        g_ge_primitive_ns, g_ge_triangle_emit_ns,
+        g_ge_direct_model_triangle_vertices_eligible, g_ge_direct_model_triangle_vertices_selected,
     };
+}
+
+void ge_renderer_set_game_clock(std::uint32_t hour, std::uint32_t minute) noexcept {
+    if (hour >= 24u || minute >= 60u) return;
+    g_night_visibility_weight.store(night_visibility_weight(hour, minute),
+                                    std::memory_order_relaxed);
 }
 
 void reset_ge_phase_totals() noexcept {
     static unsigned census_frames = 0;
     if (vertex_census_enabled() && ++census_frames == 120) {
         for (const auto &[type, c] : vertex_census)
-            std::fprintf(stderr, "[vertex-census] type=%06x draws=%llu input=%llu packed=%llu raw_gpu=%llu model_cpu=%llu legacy=%llu\n",
+            std::fprintf(stderr, "[vertex-census] type=%06x draws=%llu input=%llu packed=%llu raw_gpu=%llu model_cpu=%llu legacy=%llu "
+                "packed_skin_vertices=%llu parallel_draws=%llu parallel_vertices=%llu "
+                "fast_model_ns=%llu generic_model_ns=%llu\n",
                 type, (unsigned long long)c.draws, (unsigned long long)c.input,
-                (unsigned long long)c.packed, (unsigned long long)c.raw_gpu, (unsigned long long)c.model_cpu, (unsigned long long)c.legacy);
+                (unsigned long long)c.packed, (unsigned long long)c.raw_gpu, (unsigned long long)c.model_cpu, (unsigned long long)c.legacy,
+                (unsigned long long)c.packed_skin_vertices, (unsigned long long)c.parallel_draws,
+                (unsigned long long)c.parallel_vertices,
+                (unsigned long long)c.fast_model_ns, (unsigned long long)c.generic_model_ns);
         vertex_census.clear();
         census_frames = 0;
     }
@@ -5081,12 +5268,21 @@ void reset_ge_phase_totals() noexcept {
     g_ge_triangle_count = 0u;
     g_ge_draw_setup_ns = 0u;
     g_ge_texture_upload_ns = 0u;
-    g_ge_vertex_decode_ns = 0u;
+    g_ge_texture_lookup_ns = 0u;
+    g_ge_texture_decode_ns = 0u;
+    g_ge_texture_submit_ns = 0u;
+    g_ge_model_index_ns = 0u;
+    g_ge_model_vertex_ns = 0u;
+    g_ge_legacy_vertex_ns = 0u;
     g_ge_gpu_stage_ns = 0u;
     g_ge_triangle_prep_ns = 0u;
     g_ge_gpu_accumulate_ns = 0u;
     g_ge_primitive_count = 0u;
     g_ge_vertex_count = 0u;
+    g_ge_primitive_ns = 0u;
+    g_ge_triangle_emit_ns = 0u;
+    g_ge_direct_model_triangle_vertices_eligible = 0u;
+    g_ge_direct_model_triangle_vertices_selected = 0u;
 }
 
 } // namespace vcs

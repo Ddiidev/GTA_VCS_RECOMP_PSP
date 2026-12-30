@@ -54,12 +54,29 @@ GraphicsPanelAction draw_graphics_panel(GraphicsPanelState &state) {
         description = label("Internal resolution", "Sets the resolution used to render the game. Higher values make edges clearer and use more GPU power and memory. Native display uses physical display pixels, including Retina; lower values can improve FPS.");
         int resolution = s.rendering.internal_resolution_mode == InternalResolutionMode::Desktop ? 0 :
             s.rendering.internal_resolution_mode == InternalResolutionMode::PspNative ? 1 :
-            s.rendering.internal_resolution_mode == InternalResolutionMode::Custom ? 9 : int(s.rendering.internal_scale);
-        if (ImGui::Combo("##resolution", &resolution, "Native display\0" "1x  /  480 x 272\0" "2x  /  960 x 544\0" "3x  /  1440 x 816\0" "4x  /  1920 x 1088\0" "5x  /  2400 x 1360\0" "6x  /  2880 x 1632\0" "7x  /  3360 x 1904\0" "8x  /  3840 x 2176\0" "Custom (INI)\0")) {
-            s.rendering.internal_resolution_mode = resolution == 0 ? InternalResolutionMode::Desktop : resolution == 9 ? InternalResolutionMode::Custom : InternalResolutionMode::Scale;
+            s.rendering.internal_resolution_mode == InternalResolutionMode::Custom ? 9 :
+            s.rendering.internal_resolution_mode == InternalResolutionMode::Hd720 ? 10 : int(s.rendering.internal_scale);
+        const bool automatic_resolution = s.rendering.fsr1 != Fsr1Quality::Off ||
+            s.rendering.fsr_temporal != Fsr1Quality::Off || s.rendering.dlss != DlssQuality::Off;
+        ImGui::BeginDisabled(automatic_resolution);
+        if (ImGui::Combo("##resolution", &resolution, "Native display\0" "1x  /  480 x 272\0" "2x  /  960 x 544\0" "3x  /  1440 x 816\0" "4x  /  1920 x 1088\0" "5x  /  2400 x 1360\0" "6x  /  2880 x 1632\0" "7x  /  3360 x 1904\0" "8x  /  3840 x 2176\0" "Custom (INI)\0" "1280 x 720\0")) {
+            s.rendering.internal_resolution_mode = resolution == 0 ? InternalResolutionMode::Desktop :
+                resolution == 9 ? InternalResolutionMode::Custom :
+                resolution == 10 ? InternalResolutionMode::Hd720 : InternalResolutionMode::Scale;
             if (resolution > 0 && resolution < 9) s.rendering.internal_scale = resolution;
         }
+        ImGui::EndDisabled();
         help(description);
+        description = label("NVIDIA DLSS", "Super Resolution temporal da NVIDIA. Requer uma GPU RTX, o suporte DLSS no build e vetores de movimento do renderizador. Os modos são Moderado, Qualidade e Alta qualidade.");
+        int dlss = static_cast<int>(s.rendering.dlss);
+        ImGui::BeginDisabled(!s.dlss_available);
+        if (ImGui::Combo("##dlss", &dlss, "Desligado\0Moderado\0Qualidade\0Alta qualidade\0"))
+            s.rendering.dlss = DlssQuality(dlss);
+        ImGui::EndDisabled();
+        help(description);
+        if (!s.dlss_available) {
+            ImGui::SameLine(); ImGui::TextDisabled("indisponível neste build/adaptador");
+        }
         description = label("Fullscreen", "Fills the display with the game. Turn off to play in a window.");
         ImGui::Checkbox("##fullscreen", &s.fullscreen); help(description);
         description = label("FPS counter", "Shows the current frame rate in the corner of the screen to help compare performance.");

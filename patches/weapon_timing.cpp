@@ -13,6 +13,14 @@ std::uint32_t previous_game_ms{};
 bool have_game_ms{};
 bool diagnostic{}, disabled{};
 
+struct WeaponTimingLayout {
+    std::uint32_t fire, owner_path, no_owner_path;
+    std::uint32_t game_ms, timestep, weapon_tables;
+};
+constexpr WeaponTimingLayout us_layout{0x08A45338u, 0x08A45394u, 0x08A45408u, 7660u, 7676u, 10576u};
+constexpr WeaponTimingLayout eu_layout{0x08A456CCu, 0x08A45728u, 0x08A4579Cu, 7692u, 7708u, 10608u};
+const WeaponTimingLayout *layout{};
+
 void vehicle_damage_probe(psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
     auto &m=rt.memory(); const auto gp=ctx.gpr[28];
     const auto script=m.load32(gp-29148);
@@ -41,7 +49,7 @@ void fire_hook(psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
     bool allow=true;
     if(simplified && m.contains(weapon,28) && m.contains(owner,1930)) {
         const auto kind=m.load32(weapon+4);
-        const auto tables=m.load32(gp+10576);
+        const auto tables=m.load32(gp+layout->weapon_tables);
         if(kind<64 && m.contains(tables,8)) {
             const auto table=m.load32(tables+(m.load8(gp-7080)?0:4));
             const auto info=table+kind*112;
@@ -53,9 +61,9 @@ void fire_hook(psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
     }
     if(diagnostic && m.contains(weapon,28))
         std::fprintf(stderr,"[fire-probe] ms=%u time=%.6f dt=%.6f caller=%08x source=%08x weapon=%u state=%u ammo=%u timer=%u allow=%u\n",
-            m.load32(gp+7660),cadence.seconds(),std::bit_cast<float>(m.load32(gp+7676)),ctx.gpr[31],owner,m.load32(weapon+4),m.load32(weapon+8),m.load32(weapon+12),m.load32(weapon+20),allow);
+            m.load32(gp+layout->game_ms),cadence.seconds(),std::bit_cast<float>(m.load32(gp+layout->timestep)),ctx.gpr[31],owner,m.load32(weapon+4),m.load32(weapon+8),m.load32(weapon+12),m.load32(weapon+20),allow);
     if(!allow) {ctx.set_gpr(2,0);ctx.pc=ctx.gpr[31];return;}
-    // Original 08A45338..08A45390 prologue, then unchanged AOT. No nested
+    // Shared US/EU Fire prologue, then unchanged AOT. No nested
     // execution, no temporary changes to the global timestep or guest code.
     ctx.gpr[29]-=208;
     m.store32(ctx.gpr[29]+172,std::bit_cast<std::uint32_t>(ctx.fpr[20]));
@@ -67,7 +75,7 @@ void fire_hook(psprecomp::Runtime &rt, psprecomp::AllegrexContext &ctx) {
     ctx.gpr[7]=0x3f19999a;ctx.fpr[12]=std::bit_cast<float>(ctx.gpr[7]);
     m.store32(ctx.gpr[29]+8,ctx.gpr[7]);
     ctx.gpr[16]=ctx.gpr[4];ctx.gpr[17]=ctx.gpr[5];ctx.gpr[18]=ctx.gpr[6];
-    ctx.pc=ctx.gpr[5]?0x08A45394:0x08A45408;
+    ctx.pc=ctx.gpr[5]?layout->owner_path:layout->no_owner_path;
 }
 }
 void NpcFireCadence::advance(double seconds) {
@@ -91,19 +99,33 @@ void install_weapon_timing(psprecomp::Runtime &rt) {
     cadence.reset();have_game_ms=false;
     diagnostic=std::getenv("PSPRECOMP_DAMAGE_PROBE")!=nullptr;
     disabled=std::getenv("PSPRECOMP_DISABLE_NPC_FIRE_FIX")!=nullptr;
-    rt.register_function(0x08A45338,fire_hook,"vcs_npc_weapon_timing");
-    if(diagnostic)rt.register_function(0x08B0452C,vehicle_damage_probe,"vcs_damage_probe");
+    layout = nullptr;
+    const auto &memory = rt.memory();
+    if (rt.has_function(eu_layout.fire) && rt.has_function(eu_layout.owner_path) &&
+        rt.has_function(eu_layout.no_owner_path) && memory.contains(eu_layout.fire, 12u) &&
+        memory.load32(eu_layout.fire) == 0x27BDFF30u &&
+        memory.load32(eu_layout.fire + 4u) == 0xE7B400ACu &&
+        memory.load32(eu_layout.fire + 8u) == 0xE7B600B0u) {
+        layout = &eu_layout;
+    } else if (rt.has_function(us_layout.fire) && rt.has_function(us_layout.owner_path) &&
+               rt.has_function(us_layout.no_owner_path)) {
+        layout = &us_layout;
+    }
+    if (layout) rt.register_function(layout->fire, fire_hook, "vcs_npc_weapon_timing");
+    if (diagnostic && layout == &us_layout)
+        rt.register_function(0x08B0452C,vehicle_damage_probe,"vcs_damage_probe");
 }
 void advance_weapon_timing(psprecomp::Runtime &rt,std::uint32_t gp) {
+    if (!layout) return;
     auto &m=rt.memory();if(gp<29148 || !m.contains(gp-29148,40000))return;
-    const auto ms=m.load32(gp+7660);
+    const auto ms=m.load32(gp+layout->game_ms);
     if(have_game_ms && ms<previous_game_ms && previous_game_ms-ms<0x80000000u) cadence.reset();
-    const auto step=std::bit_cast<float>(m.load32(gp+7676));
+    const auto step=std::bit_cast<float>(m.load32(gp+layout->timestep));
     if(!have_game_ms || ms!=previous_game_ms) cadence.advance(double(step)/50.0);
     previous_game_ms=ms;have_game_ms=true;
     // Read-only per-frame telemetry for 30/60 FPS swimming-combat comparisons.
     // Deliberately does not pin position, movement state, health or stamina.
-    if(diagnostic) {
+    if(diagnostic && layout == &us_layout) {
         const auto player=m.load32(0x08BDE4B0u+352u*m.load8(gp+7800));
         if(player>=0x08800000u && m.contains(player,0xCC8)) {
             auto f=[&](unsigned offset){return std::bit_cast<float>(m.load32(player+offset));};

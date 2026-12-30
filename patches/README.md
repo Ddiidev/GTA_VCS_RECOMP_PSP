@@ -18,6 +18,37 @@ The VCS patch target depends only on `psprecomp_core`. Host integration supplies
 the selected frame rate. It does not depend on SDL, Vulkan, DirectX or the UI.
 The standalone repository keeps the patch module independent of the renderer.
 
+## PAL game and mission clocks
+
+The Windows DX12 host enables `pal_game_clock.cpp` for ULES00502 1.02 at
+the first game frame. This keeps the PAL intro and initial loader on their
+original schedule. During gameplay the host uses monotonic time for the
+PSP clock, including while the display is waiting and other PSP threads run.
+Reopening the settings menu or changing the rate resets the pacing anchor.
+An explicit `PSPRECOMP_REALTIME_CAPPED` override or a disabled host frame
+limiter bypasses automatic activation.
+
+Three separate conversions used to discard the fraction of a millisecond
+on every update. The patch checks the PAL instructions and entry points
+before enabling all three hooks.
+
+- The continuation at `0x08A115D0` runs the original timer and carries the
+  remainder of 294,912 ticks per millisecond to the next ordinary update.
+  It leaves the floating point physics step unchanged.
+- The script loop keeps its integer delta in `s0` across the call returning
+  to `0x088698B4`. The hook supplies the current game-clock delta there.
+  The original loop increments the two timers on each active script.
+- The HUD clock at `0x08AA3F24` resumes at `0x08AA3BD8` with the same delta.
+  The original code counts up or down, emits the final warnings and clears
+  expired clocks.
+
+Paused, scaled, scripted fixed-step and long clamped updates keep their
+original behavior. In the PAL branch of `vcs_mission_fps_aot_tests`, the
+recompiled timer, script loop and HUD process three simulated minutes at
+30 and 60 FPS, two 120 Hz display periods per frame, and live rate changes.
+The test checks the two script clocks, a countdown to zero and its warning
+calls. It uses a synthetic timer variable and does not play a full mission.
+
 ## Mission timing and NPC firing fixes
 
 Target: **ULUS10160 1.03**, load base `0x08804000`, executable SHA-256

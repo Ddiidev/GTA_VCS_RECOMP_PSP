@@ -1,17 +1,20 @@
 #pragma once
 
 #include <filesystem>
+#include <string_view>
 
 namespace vcs {
 
+enum class BootstrapSource { Adjacent, Configuration, CommandLine };
+
 struct BootstrapPaths {
     std::filesystem::path game_root;
-    bool discovered_from_psp_data{};
+    BootstrapSource source{};
 };
 
-// --game-root <directory>, or assets below <exe_dir>/PSP_DATA with no arguments.
 [[nodiscard]] BootstrapPaths resolve_bootstrap_paths(
     int argc, const char *const *argv,
-    const std::filesystem::path &executable_directory);
+    const std::filesystem::path &executable_directory,
+    std::string_view configured_game_root = {});
 
 } // namespace vcs

@@ -34,7 +34,14 @@ option(PSPRECOMP_VCS_AOT_LTO
 
 option(PSPRECOMP_PROFILE_GUIDED_AOT
     "Optimize the measured VCS hot AOT units above the base generated level" ON)
-set(PSPRECOMP_HOT_GENERATED_OPT_LEVEL "1" CACHE STRING
+set(VCS_HOT_OPT_DEFAULT "1")
+set(VCS_DX12_CITY_AOT OFF)
+if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT VCS_WINDOWS_VULKAN_GE
+        AND CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT PSPRECOMP_ENABLE_SANITIZERS)
+    set(VCS_DX12_CITY_AOT ON)
+    set(VCS_HOT_OPT_DEFAULT "3")
+endif()
+set(PSPRECOMP_HOT_GENERATED_OPT_LEVEL "${VCS_HOT_OPT_DEFAULT}" CACHE STRING
     "Optimization level for profile-guided VCS AOT units (0, 1, 2 or 3)")
 set_property(CACHE PSPRECOMP_HOT_GENERATED_OPT_LEVEL PROPERTY STRINGS 0 1 2 3)
 if(NOT PSPRECOMP_HOT_GENERATED_OPT_LEVEL MATCHES "^[0-3]$")
@@ -88,6 +95,13 @@ if(PSPRECOMP_PROFILE_GUIDED_AOT)
     # units remain /Ob0 until their oversized helpers are split/noinline.
     set(VCS_HOT_UNIT_IDS
         0043)
+    if(VCS_DX12_CITY_AOT)
+        # Most frequent generated units sampled on the DX12 city route.
+        # Keep MSVC's inlining workaround and other platforms independent.
+        list(APPEND VCS_HOT_UNIT_IDS
+            0011 0018 0022 0023 0024 0036 0044 0067 0084 0085
+            0086 0089 0091 0129 0142 0152 0154 0163 0173)
+    endif()
     set(VCS_HOT_SOURCES)
     foreach(VCS_UNIT_ID IN LISTS VCS_HOT_UNIT_IDS)
         set(VCS_UNIT_SOURCE "${VCS_PROFILE_DIR}/game/generated/generated_unit_${VCS_UNIT_ID}.cpp")
@@ -147,14 +161,43 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         COMPILE_OPTIONS "-O${PSPRECOMP_HOST_OPT_LEVEL}")
 endif()
 
-set(VCS_GPU_BACKEND_SOURCE graphics/ge_gpu_backend_dx12.cpp)
-if(NOT WIN32)
+set(VCS_GPU_BACKEND_SOURCE graphics/ge_gpu_backend_dx12.cpp graphics/dx12_fsr.cpp)
+if(NOT WIN32 OR VCS_WINDOWS_VULKAN_GE)
     include("${VCS_PROFILE_DIR}/cmake/VulkanBackend.cmake")
     set(VCS_GPU_BACKEND_SOURCE)
+else()
+    include("${VCS_PROFILE_DIR}/cmake/Dx12Upscalers.cmake")
+    set_property(SOURCE graphics/ge_renderer.cpp graphics/vcs_draw_distance_patch.cpp
+        APPEND PROPERTY COMPILE_DEFINITIONS VCS_GE_DX12=1)
+    set(VCS_GE_MODEL_DECODE_PATH "${VCS_PROFILE_DIR}/graphics/shaders/ge_model_decode.inc")
+    set(VCS_GE_MODEL_HLSL_PATH "${VCS_PROFILE_DIR}/graphics/shaders/ge_model_dx12.hlsl")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${VCS_GE_MODEL_DECODE_PATH}" "${VCS_GE_MODEL_HLSL_PATH}")
+    file(READ "${VCS_GE_MODEL_DECODE_PATH}" VCS_GE_MODEL_DECODE)
+    file(READ "${VCS_GE_MODEL_HLSL_PATH}" VCS_GE_MODEL_HLSL)
+    string(REPLACE "#include \"ge_model_decode.inc\"" "${VCS_GE_MODEL_DECODE}"
+        VCS_GE_MODEL_HLSL "${VCS_GE_MODEL_HLSL}")
+    configure_file("${VCS_PROFILE_DIR}/graphics/dx12_ge_model_shader.hpp.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/dx12_ge_model_shader.hpp" @ONLY)
+    set(VCS_FSR1_DIR "${VCS_PROFILE_DIR}/third_party/fsr1")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${VCS_FSR1_DIR}/ffx_a.h" "${VCS_FSR1_DIR}/ffx_fsr1.h")
+    # AMD's headers exceed MSVC's limit for a single C++ string literal.
+    file(READ "${VCS_FSR1_DIR}/ffx_a.h" VCS_FSR1_PORTABILITY_HLSL HEX)
+    file(READ "${VCS_FSR1_DIR}/ffx_fsr1.h" VCS_FSR1_FILTERS_HLSL HEX)
+    string(REPEAT "[0-9a-f][0-9a-f]" 16 VCS_FSR1_BYTE_ROW)
+    foreach(header VCS_FSR1_PORTABILITY_HLSL VCS_FSR1_FILTERS_HLSL)
+        string(REGEX REPLACE "(${VCS_FSR1_BYTE_ROW})" "\\1\n" ${header} "${${header}}")
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1, " ${header} "${${header}}")
+    endforeach()
+    configure_file("${VCS_PROFILE_DIR}/graphics/dx12_fsr_shader.hpp.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/dx12_fsr_shader.hpp" @ONLY)
+    set_property(SOURCE graphics/ge_gpu_backend_dx12.cpp APPEND PROPERTY
+        INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
 set(VCS_HDR_POST_SOURCE graphics/vcs_hdr_post_dx12_stub.cpp)
 if(WIN32)
-    set(VCS_WINDOW_SOURCE host/display_window.cpp)
+    set(VCS_WINDOW_SOURCE host/display_window.cpp host/windows_pause_menu.cpp)
     set(VCS_DEFAULT_CONFIG config/VCSNative.ini)
     set(VCS_DEFAULT_SHADER_CONFIG config/ProperShaders.ini)
 else()
@@ -181,6 +224,7 @@ else()
 endif()
 set(VCS_HOST_SOURCES
     host/vcs_bootstrap_paths.cpp
+    host/vcs_legacy_settings.cpp
     host/vcs_profile.cpp
     host/vcs_native_fast_paths.cpp
     graphics/framebuffer_capture.cpp
@@ -221,6 +265,10 @@ function(vcs_target_common target)
                 "${VCS_PROFILE_DIR}/third_party/ffmpeg/lib/${VCS_FFMPEG_LIB}.lib")
         endforeach()
         target_link_libraries(${target} PRIVATE winmm d3d12 dxgi d3dcompiler dxguid)
+        target_link_libraries(${target} PRIVATE windowscodecs)
+        if(TARGET vcs_vulkan)
+            target_link_libraries(${target} PRIVATE vcs_vulkan)
+        endif()
     else()
         # Use headers and libraries from the same installation. The bundled
         # Windows FFmpeg 7 headers are not ABI-compatible with FFmpeg 8 on macOS.
@@ -243,6 +291,15 @@ endfunction()
 
 set(VCS_APP_RESOURCES)
 if(WIN32)
+    enable_language(RC)
+    # Compile the resource without the game's C++ include paths. MinGW's
+    # resource preprocessor breaks on those paths when the checkout has spaces.
+    add_library(vcs_menu_font OBJECT resources/menu_font.rc)
+    list(APPEND VCS_APP_RESOURCES $<TARGET_OBJECTS:vcs_menu_font>)
+    set_property(SOURCE resources/menu_font.rc PROPERTY OBJECT_DEPENDS
+        "${VCS_PROFILE_DIR}/resources/pricedow.ttf;${VCS_PROFILE_DIR}/resources/pricedow-license.html")
+endif()
+if(WIN32 AND NOT MINGW)
     list(APPEND VCS_APP_RESOURCES resources/VCSNative.rc)
 endif()
 
@@ -263,13 +320,30 @@ target_link_libraries(vcs_boot_image PUBLIC psprecomp_core)
 
 add_executable(VCSNative
     ${VCS_APP_RESOURCES}
+    host/vcs_pc_input_patch.cpp
+    graphics/vcs_eu_world.cpp
+    patches/population_spawn_visibility.cpp
     host/main.cpp
     ${VCS_HOST_SOURCES}
     ${VCS_GENERATED}
 )
 vcs_target_common(VCSNative)
 target_link_libraries(VCSNative PRIVATE vcs_boot_image)
+if(TARGET vcs_vulkan)
+    vcs_stage_upscalers(VCSNative)
+elseif(WIN32)
+    vcs_stage_dx12_upscalers(VCSNative)
+endif()
 vcs_set_runtime_output(VCSNative)
+if(WIN32 AND TARGET vcs_vulkan)
+    add_executable(VCSLauncher WIN32 host/windows_launcher.cpp)
+    target_include_directories(VCSLauncher PRIVATE $<TARGET_PROPERTY:Vulkan::Vulkan,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(VCSLauncher PRIVATE dxgi dxguid user32 gdi32)
+    if(MINGW)
+        target_link_options(VCSLauncher PRIVATE -static)
+    endif()
+    vcs_set_runtime_output(VCSLauncher)
+endif()
 if(APPLE)
     target_link_options(VCSNative PRIVATE "-Wl,-stack_size,0x4000000")
 endif()
@@ -306,6 +380,10 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     if(NOT PSPRECOMP_BUILD_TESTS)
         enable_testing()
     endif()
+    set(VCS_TEST_BOOT_METADATA "${VCS_PROFILE_DIR}/game/bootstrap/metadata.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${VCS_TEST_BOOT_METADATA}")
+    file(READ "${VCS_TEST_BOOT_METADATA}" VCS_TEST_BOOT_JSON)
+    string(JSON VCS_TEST_GAME GET "${VCS_TEST_BOOT_JSON}" game)
     # Exercise the actual generated function, keeping its complete control-flow
     # graph: reducing it changes instruction selection and can hide the bug.
     # Foreign AOT entries are unreachable with chaining disabled; abort if that
@@ -313,6 +391,23 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     set(VCS_AOT_RESUME_SOURCE "${VCS_PROFILE_DIR}/game/generated/generated_unit_0143.cpp")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${VCS_AOT_RESUME_SOURCE}")
     file(READ "${VCS_AOT_RESUME_SOURCE}" VCS_AOT_RESUME_CODE)
+    # Each revision exercises a registered continuation after a foreign call
+    # in the same large generated unit.
+    if(VCS_TEST_GAME STREQUAL "ULES00502 1.02")
+        set(VCS_AOT_RESUME_ADDRESS 08A433A4)
+        set(VCS_AOT_RESUME_NEXT_PC 0x08B20D78u)
+        set(VCS_AOT_RESUME_NEXT_ARG 0x3E4CCCCDu)
+    elseif(VCS_TEST_GAME STREQUAL "ULUS10160 1.03")
+        set(VCS_AOT_RESUME_ADDRESS 08A41600)
+        set(VCS_AOT_RESUME_NEXT_PC 0x0890043Cu)
+        set(VCS_AOT_RESUME_NEXT_ARG 0x46u)
+    else()
+        message(FATAL_ERROR "No AOT resume fixture for ${VCS_TEST_GAME}")
+    endif()
+    string(FIND "${VCS_AOT_RESUME_CODE}" "L_${VCS_AOT_RESUME_ADDRESS}:" VCS_AOT_RESUME_LABEL)
+    if(VCS_AOT_RESUME_LABEL EQUAL -1)
+        message(FATAL_ERROR "Generated unit 0143 is missing the AOT resume site for ${VCS_TEST_GAME}")
+    endif()
     string(REGEX MATCHALL "recomp_unit_[0-9]+_entry" VCS_AOT_RESUME_ENTRIES "${VCS_AOT_RESUME_CODE}")
     list(REMOVE_DUPLICATES VCS_AOT_RESUME_ENTRIES)
     list(REMOVE_ITEM VCS_AOT_RESUME_ENTRIES recomp_unit_0143_entry)
@@ -326,6 +421,10 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     add_executable(vcs_aot_resume_tests tests/aot_resume_tests.cpp
         "${VCS_AOT_RESUME_SOURCE}" "${CMAKE_CURRENT_BINARY_DIR}/aot_resume_stubs.cpp")
     target_include_directories(vcs_aot_resume_tests PRIVATE game/generated)
+    target_compile_definitions(vcs_aot_resume_tests PRIVATE
+        VCS_AOT_RESUME_PC=0x${VCS_AOT_RESUME_ADDRESS}u
+        VCS_AOT_RESUME_NEXT_PC=${VCS_AOT_RESUME_NEXT_PC}
+        VCS_AOT_RESUME_NEXT_ARG=${VCS_AOT_RESUME_NEXT_ARG})
     target_link_libraries(vcs_aot_resume_tests PRIVATE psprecomp_core)
     add_test(NAME vcs_aot_resume_tests COMMAND vcs_aot_resume_tests)
     set_tests_properties(vcs_aot_resume_tests PROPERTIES
@@ -333,16 +432,31 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
 
     # Run the unmodified AOT camera caller and model visibility routines. This
     # catches a hook registered at a local goto label and tests actual culling.
-    set(VCS_DISTANCE_AOT_SOURCES game/generated/generated_unit_0076.cpp game/generated/generated_unit_0080.cpp
-        game/generated/generated_unit_0136.cpp game/generated/generated_unit_0170.cpp)
+    if(VCS_TEST_GAME STREQUAL "ULES00502 1.02")
+        set(VCS_DISTANCE_TEST_SOURCE tests/draw_distance_pal_tests.cpp)
+        set(VCS_DISTANCE_AOT_SOURCES game/generated/generated_unit_0136.cpp)
+        if(WIN32 AND NOT VCS_WINDOWS_VULKAN_GE)
+            list(APPEND VCS_DISTANCE_AOT_SOURCES game/generated/generated_unit_0080.cpp)
+            set_property(SOURCE tests/draw_distance_pal_tests.cpp APPEND PROPERTY COMPILE_DEFINITIONS VCS_GE_DX12=1)
+        endif()
+    else()
+        set(VCS_DISTANCE_TEST_SOURCE tests/draw_distance_tests.cpp)
+        set(VCS_DISTANCE_AOT_SOURCES game/generated/generated_unit_0076.cpp game/generated/generated_unit_0080.cpp
+            game/generated/generated_unit_0136.cpp game/generated/generated_unit_0170.cpp)
+    endif()
     set(VCS_DISTANCE_ENTRIES "")
+    set(VCS_DISTANCE_LOCAL_ENTRIES "")
     foreach(VCS_DISTANCE_SOURCE IN LISTS VCS_DISTANCE_AOT_SOURCES)
+        get_filename_component(VCS_DISTANCE_UNIT "${VCS_DISTANCE_SOURCE}" NAME_WE)
+        string(REPLACE "generated_unit_" "recomp_unit_" VCS_DISTANCE_UNIT "${VCS_DISTANCE_UNIT}")
+        list(APPEND VCS_DISTANCE_LOCAL_ENTRIES "${VCS_DISTANCE_UNIT}_entry")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${VCS_PROFILE_DIR}/${VCS_DISTANCE_SOURCE}")
         file(READ "${VCS_PROFILE_DIR}/${VCS_DISTANCE_SOURCE}" VCS_DISTANCE_CODE)
         string(REGEX MATCHALL "recomp_unit_[0-9]+_entry" VCS_DISTANCE_FOUND "${VCS_DISTANCE_CODE}")
         list(APPEND VCS_DISTANCE_ENTRIES ${VCS_DISTANCE_FOUND})
     endforeach()
     list(REMOVE_DUPLICATES VCS_DISTANCE_ENTRIES)
-    list(REMOVE_ITEM VCS_DISTANCE_ENTRIES recomp_unit_0076_entry recomp_unit_0080_entry recomp_unit_0136_entry recomp_unit_0170_entry)
+    list(REMOVE_ITEM VCS_DISTANCE_ENTRIES ${VCS_DISTANCE_LOCAL_ENTRIES})
     set(VCS_DISTANCE_STUBS "#include \"psprecomp/runtime.hpp\"\n#include <cstdlib>\nnamespace psprecomp {\n")
     foreach(VCS_DISTANCE_ENTRY IN LISTS VCS_DISTANCE_ENTRIES)
         string(APPEND VCS_DISTANCE_STUBS "void ${VCS_DISTANCE_ENTRY}(Runtime&, AllegrexContext&, std::uint16_t, GuestMemory::AotFastView&) { std::abort(); }\n")
@@ -353,11 +467,16 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     target_include_directories(vcs_world_streaming_tests PRIVATE graphics)
     target_link_libraries(vcs_world_streaming_tests PRIVATE psprecomp_core)
     add_test(NAME vcs_world_streaming_tests COMMAND vcs_world_streaming_tests)
+    if(WIN32 AND NOT VCS_WINDOWS_VULKAN_GE)
+        add_executable(vcs_disc_preload_tests tests/disc_preload_tests.cpp)
+        target_include_directories(vcs_disc_preload_tests PRIVATE host)
+        add_test(NAME vcs_disc_preload_tests COMMAND vcs_disc_preload_tests)
+    endif()
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME vcs_world_streaming_data_tests COMMAND "${Python3_EXECUTABLE}"
         "${VCS_PROFILE_DIR}/tests/world_streaming_data_tests.py")
 
-    add_executable(vcs_draw_distance_tests tests/draw_distance_tests.cpp ${VCS_DISTANCE_AOT_SOURCES}
+    add_executable(vcs_draw_distance_tests ${VCS_DISTANCE_TEST_SOURCE} ${VCS_DISTANCE_AOT_SOURCES}
         "${CMAKE_CURRENT_BINARY_DIR}/distance_stubs.cpp" graphics/vcs_draw_distance_patch.cpp
         host/vcs_config.cpp host/vcs_camera_input.cpp host/vcs_vehicle_input.cpp)
     target_include_directories(vcs_draw_distance_tests PRIVATE game/generated host graphics)
@@ -374,11 +493,25 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
         "${VCS_PROFILE_DIR}/tests/world_catalog_tests.py")
     add_test(NAME vcs_packaging_tests COMMAND "${Python3_EXECUTABLE}"
         "${VCS_PROFILE_DIR}/tests/packaging_tests.py")
+    if(WIN32 AND Python3_VERSION VERSION_GREATER_EQUAL "3.10")
+        add_test(NAME vcs_windows_frame_pacing_tests COMMAND "${Python3_EXECUTABLE}" -B
+            "${VCS_PROFILE_DIR}/tests/windows_frame_pacing_tests.py")
+    endif()
 
     add_executable(vcs_profile_tests tests/vcs_profile_tests.cpp ${VCS_HOST_SOURCES})
     vcs_target_common(vcs_profile_tests)
+    if(TARGET vcs_vulkan)
+        target_compile_definitions(vcs_profile_tests PRIVATE VCS_TEST_VULKAN_GE=1)
+        add_test(NAME vcs_ge_raw_model_tests COMMAND vcs_profile_tests --ge-raw-model)
+    endif()
     vcs_set_runtime_output(vcs_profile_tests)
     add_test(NAME vcs_profile_tests COMMAND vcs_profile_tests)
+    add_test(NAME vcs_savedata_tests COMMAND vcs_profile_tests --savedata)
+    if(WIN32)
+        add_test(NAME vcs_windows_display_shutdown_tests COMMAND "${Python3_EXECUTABLE}" -B
+            "${VCS_PROFILE_DIR}/tests/windows_display_shutdown_tests.py" "$<TARGET_FILE:vcs_profile_tests>")
+        set_tests_properties(vcs_windows_display_shutdown_tests PROPERTIES TIMEOUT 35)
+    endif()
 
     add_executable(vcs_atrac_stream_tests tests/atrac_stream_tests.cpp ${VCS_HOST_SOURCES})
     vcs_target_common(vcs_atrac_stream_tests)
@@ -406,6 +539,13 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     target_include_directories(vcs_graphics_settings_tests PRIVATE host graphics)
     target_link_libraries(vcs_graphics_settings_tests PRIVATE psprecomp_core)
     add_test(NAME vcs_graphics_settings_tests COMMAND vcs_graphics_settings_tests)
+    if(WIN32)
+        add_executable(vcs_windows_pause_menu_tests tests/windows_pause_menu_tests.cpp
+            host/windows_pause_menu.cpp $<TARGET_OBJECTS:vcs_menu_font>)
+        target_include_directories(vcs_windows_pause_menu_tests PRIVATE host graphics)
+        target_link_libraries(vcs_windows_pause_menu_tests PRIVATE user32 gdi32)
+        add_test(NAME vcs_windows_pause_menu_tests COMMAND vcs_windows_pause_menu_tests)
+    endif()
 
     add_executable(audio_resampler_tests tests/audio_resampler_tests.cpp)
     target_include_directories(audio_resampler_tests PRIVATE host graphics)
@@ -423,13 +563,18 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
         add_test(NAME vcs_boot_image_reference_tests COMMAND vcs_boot_image_tests
             "${VCS_PROFILE_DIR}/assets/game/PSP_GAME/SYSDIR/EBOOT_DECRYPTED.ELF")
     endif()
+    add_executable(vcs_texture_tests tests/texture_replacement_tests.cpp
+        graphics/texture_replacements.cpp graphics/graphics_settings.cpp host/vcs_config.cpp
+        host/vcs_camera_input.cpp host/vcs_vehicle_input.cpp)
+    target_include_directories(vcs_texture_tests PRIVATE host graphics)
+    target_link_libraries(vcs_texture_tests PRIVATE psprecomp_core)
+    if(WIN32)
+        target_link_libraries(vcs_texture_tests PRIVATE windowscodecs ole32 uuid)
+    else()
+        target_link_libraries(vcs_texture_tests PRIVATE ${PNG_LIBRARIES})
+    endif()
+    add_test(NAME vcs_texture_tests COMMAND vcs_texture_tests)
     if(NOT WIN32)
-        add_executable(vcs_texture_tests tests/texture_replacement_tests.cpp
-            graphics/texture_replacements.cpp graphics/graphics_settings.cpp host/vcs_config.cpp
-            host/vcs_camera_input.cpp host/vcs_vehicle_input.cpp)
-        target_include_directories(vcs_texture_tests PRIVATE host graphics ${PNG_INCLUDE_DIRS})
-        target_link_libraries(vcs_texture_tests PRIVATE psprecomp_core ${PNG_LIBRARIES})
-        add_test(NAME vcs_texture_tests COMMAND vcs_texture_tests)
         add_executable(vcs_graphics_panel_tests tests/graphics_panel_tests.cpp
             graphics/graphics_settings.cpp host/vcs_config.cpp
             host/vcs_camera_input.cpp host/vcs_vehicle_input.cpp)

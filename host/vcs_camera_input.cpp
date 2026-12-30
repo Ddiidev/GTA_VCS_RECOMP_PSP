@@ -2,7 +2,7 @@
 
 #include "vcs_config.hpp"
 
-#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -15,6 +15,8 @@ namespace {
 // the two axes is not either.
 std::atomic<int> g_axis_x{0};
 std::atomic<int> g_axis_y{0};
+// Odd values identify an active aim. Advance on both press and release.
+std::atomic<std::uint32_t> g_mouse_aim_generation{0u};
 
 } // namespace
 
@@ -30,6 +32,19 @@ bool vcs_camera_hook_enabled() noexcept {
 }
 
 int vcs_camera_axis_x() noexcept { return g_axis_x.load(std::memory_order_relaxed); }
+
+int vcs_mouse_camera_axis(double delta) noexcept {
+    const double scaled = std::abs(delta) * (vcs_configuration().controls.mouse_sensitivity / 12.0);
+    // The camera squares the input. Start with a square root to keep a
+    // small mouse movement useful and roll off smoothly on large sweeps.
+    const double magnitude = 192.0 * std::sqrt(scaled / (scaled + 40.0));
+    return static_cast<int>(std::lround(std::copysign(magnitude, delta)));
+}
+
+std::uint32_t vcs_mouse_aim_session() noexcept {
+    const auto generation = g_mouse_aim_generation.load(std::memory_order_relaxed);
+    return generation & 1u ? generation : 0u;
+}
 
 int vcs_camera_axis_y() noexcept {
     const int y = g_axis_y.load(std::memory_order_relaxed);
@@ -55,22 +70,12 @@ float vcs_ped_camera_up_limit_radians() noexcept {
            kDegreesToRadians;
 }
 
-void vcs_camera_set_axes(int x, int y) noexcept {
-    // Halved, because the accessor being replaced halves too.
-    //
-    // The stock function at 0x0898BB4C computes DPADRIGHT - DPADLEFT and then
-    // shifts right by one before returning -- the value the camera logic was
-    // written against is half the deflection, not the deflection. Handing over
-    // the full range made every frame add twice the pitch the code expects,
-    // which walks the camera past the angles the game covers; one stall was
-    // photographed with the view pointing straight down at the player, which
-    // VCS never does on its own.
-    // The ceiling is applied where the curve is shaped, in display_window.cpp,
-    // so slow movement keeps its full resolution and only the peak is held
-    // down. Halving everything here instead cost all the precision at the
-    // bottom of the range and made the camera crawl.
-    g_axis_x.store(std::clamp(x, -127, 127), std::memory_order_relaxed);
-    g_axis_y.store(std::clamp(y, -127, 127), std::memory_order_relaxed);
+void vcs_camera_set_axes(int x, int y, bool mouse_aim) noexcept {
+    g_axis_x.store(x, std::memory_order_relaxed);
+    g_axis_y.store(y, std::memory_order_relaxed);
+    const auto generation = g_mouse_aim_generation.load(std::memory_order_relaxed);
+    if ((generation & 1u) != static_cast<std::uint32_t>(mouse_aim))
+        g_mouse_aim_generation.store(generation + 1u, std::memory_order_relaxed);
 }
 
 void vcs_camera_note_return(int value) noexcept {

@@ -1,9 +1,20 @@
 #include "framebuffer_capture.hpp"
+#ifdef _WIN32
+#include "display_window.hpp"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include "ge_gpu_backend.hpp"
 #include "ge_renderer.hpp"
 #include "ge_matrix_stream.hpp"
 #include "ge_texture_signature.hpp"
 #include "vcs_profile.hpp"
+#include "vcs_legacy_settings.hpp"
 #include "vcs_test_camera.hpp"
 #include "vcs_config.hpp"
 
@@ -12,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <chrono>
@@ -25,6 +37,100 @@
 namespace {
 void require(bool condition, const char *message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+#ifdef _WIN32
+void test_window_shutdown(std::string_view mode) {
+    const vcs::Win32DisplayLifetime display_lifetime;
+    require(_putenv_s("PSPRECOMP_WINDOW", "1") == 0, "Enable the test window");
+    require(_putenv_s("PSPRECOMP_TEST_SCRIPTED_INPUT", "1") == 0, "Disable input capture");
+    require(_putenv_s("PSPRECOMP_WINDOW_HOLD", mode == "close" ? "1" : "0") == 0,
+            "Set window hold mode");
+    const auto window = static_cast<HWND>(vcs::display_window_surface().window);
+    require(window && IsWindow(window), "The test window exists");
+    vcs::display_window_set_status("Waiting for the last native DX12 frame to finish");
+    if (mode == "early-return") return; // Scope exit without an explicit shutdown.
+    if (mode == "close") {
+        require(PostMessageW(window, WM_CLOSE, 0, 0), "Request a user close");
+    } else {
+        Sleep(250); // Stop around the first status timer tick.
+    }
+    vcs::display_window_shutdown();
+    require(!IsWindow(window) && !vcs::display_window_surface().window,
+            "Shutdown waits for the owner thread to destroy the HWND");
+    vcs::display_window_shutdown();
+}
+#endif
+
+void test_pal_pause_settings() {
+    psprecomp::GuestMemory memory(32u * 1024u * 1024u);
+    constexpr std::uint32_t gp = 0x08BB0000u;
+    constexpr std::uint32_t frontend = 0x08BC0000u;
+    constexpr std::uint32_t mode = 0x08BDEA66u;
+    require(!vcs::read_legacy_pause_settings(memory, gp), "empty PAL frontend has no settings");
+    memory.store32(gp + 5908u, frontend);
+    memory.store8(frontend + 8u, 1u);
+    memory.store32(frontend + 12u, 288u);
+    memory.store8(frontend + 19u, 0u);
+    memory.store8(frontend + 24u, 1u);
+    memory.store8(frontend + 25u, 0x55u);
+    memory.store8(gp + 7732u, 96u);
+    memory.store8(gp + 7733u, 112u);
+    memory.store8(gp - 16128u, 1u);
+    memory.store8(gp - 16129u, 0u);
+    memory.store16(mode, 3u);
+    auto initial = vcs::LegacyPauseSettings{};
+    initial.dpad_movement = true;
+    require(vcs::read_legacy_pause_settings(memory, gp) == initial,
+            "PAL settings reflect the guest frontend and audio/input state");
+    const vcs::LegacyPauseSettings changed{false, 320u, 2u, false, 80u, 48u, false, false, true};
+    require(vcs::apply_legacy_pause_settings(memory, gp, changed), "applying supported PAL values failed");
+    require(vcs::read_legacy_pause_settings(memory, gp) == changed, "PAL settings round trip failed");
+    require(memory.load16(mode) == 1u && memory.load8(frontend + 25u) == 0x55u &&
+                memory.load32(frontend + 28u) == 48u && memory.load32(frontend + 32u) == 80u,
+            "the game keeps its movement mode, neighboring fields and audio save mirrors");
+    auto invalid = changed;
+    invalid.radar = 3u;
+    require(!vcs::apply_legacy_pause_settings(memory, gp, invalid) &&
+                vcs::read_legacy_pause_settings(memory, gp) == changed,
+            "an invalid PAL option changed the guest settings");
+    auto analog = changed;
+    analog.dpad_movement = false;
+    require(vcs::apply_legacy_pause_settings(memory, gp, analog) &&
+                vcs::read_legacy_pause_settings(memory, gp) == analog && memory.load16(mode) == 0u,
+            "changing PAL movement recomputes the current scheme's guest pad mode");
+    constexpr std::uint32_t manager = frontend + 0x100u;
+    memory.store32(gp + 5928u, manager);
+    auto audio = analog;
+    audio.radio_station = 4u;
+    const auto station = vcs::legacy_audio_calls(memory, gp, analog, audio, true);
+    require(station && (*station)[0].function == 0x089C6EC4u && (*station)[0].a0 == frontend &&
+                (*station)[0].a1 == 13u && (*station)[0].a2 == 4u && (*station)[1].function == 0u,
+            "radio selection uses the PAL guest setter even when the custom track list is empty");
+    audio.radio_station = 9u;
+    audio.custom_tracks = true;
+    require(!vcs::legacy_audio_calls(memory, gp, analog, audio, true),
+            "custom tracks cannot be enabled with an empty guest track list");
+    constexpr auto indexes = manager + 0x80u;
+    constexpr auto tracks = manager + 0x90u;
+    memory.store32(manager + 12u, tracks);
+    memory.store32(manager + 16u, tracks + 12u);
+    memory.store32(manager + 36u, indexes);
+    memory.store32(manager + 40u, indexes + 4u);
+    memory.store32(indexes, 0u);
+    const auto enable_tracks = vcs::legacy_audio_calls(memory, gp, analog, audio, true);
+    require(enable_tracks && (*enable_tracks)[0].a1 == 12u && (*enable_tracks)[0].a2 == 1u &&
+                (*enable_tracks)[1].function == 0x088B5BCCu && (*enable_tracks)[1].a0 == manager &&
+                (*enable_tracks)[1].a1 == 1u && !vcs::legacy_audio_calls(memory, gp, analog, audio, false),
+            "a playable track and the memory stick are required to enable the custom source");
+    memory.store8(frontend + 27u, 9u);
+    memory.store32(frontend + 36u, 1u);
+    auto mute = audio;
+    mute.custom_tracks = false;
+    const auto mute_calls = vcs::legacy_audio_calls(memory, gp, audio, mute, true);
+    require(mute_calls && (*mute_calls)[0].a1 == 12u && (*mute_calls)[0].a2 == 0u &&
+                (*mute_calls)[1].a1 == 0u && (*mute_calls)[2].a1 == 13u && (*mute_calls)[2].a2 == 9u,
+            "radio off clears the custom source before selecting the silent station");
 }
 
 void test_savedata_autoload_filesystem() {
@@ -43,7 +149,7 @@ void test_savedata_autoload_filesystem() {
     auto &m = rt.memory();
     constexpr unsigned param = 0x08900000, data = 0x08901000,
                        path = 0x08902000, entry = 0x08903000, stat = 0x08904000,
-                       tick = 0x08905000, best = tick + 8;
+                       tick = 0x08905000, best = tick + 8, names = 0x08906000;
     auto string = [&](unsigned address, const std::string &s) {
         m.copy_in(address, std::span(reinterpret_cast<const std::uint8_t *>(s.c_str()), s.size()+1));
     };
@@ -54,9 +160,21 @@ void test_savedata_autoload_filesystem() {
         require(!rt.stopped(), "savedata import stopped the runtime");
         return c.gpr[2];
     };
+    string(path, "fatms0:");
+    require(call("IoFileMgrForUser", 0x54F5FB11u, {path, 0x02425823u, 0u, 0u, data, 4u}) == 0u &&
+                m.load32(data) == 1u,
+            "memory stick status uses the PSP EABI output registers");
+    require(call("IoFileMgrForUser", 0x54F5FB11u, {path, 0x02425823u, 0u, 0u, data, 3u}) == 0x80010016u,
+            "memory stick status rejects a short output buffer");
     auto utility = [&](unsigned mode, const std::string &slot) {
         m.zero(param, 0x600); m.store32(param, 0x600); m.store32(param+0x30, mode);
         string(param+0x3C, "ULUS10160"); string(param+0x4C, slot); string(param+0x64, "DATA.BIN");
+        if (mode == 4 || mode == 5) {
+            m.zero(names, 60);
+            string(names, "S92F4");
+            string(names + 20, "S92F0");
+            m.store32(param + 0x60, names);
+        }
         m.store32(param+0x74, data); m.store32(param+0x78, 4); m.store32(param+0x7C, 4);
         require(call("sceUtility", 0x50C4CD57, {param}) == 0, "savedata init failed");
         require(call("sceUtility", 0x8874DBE0, {}) == 1, "savedata INIT missing");
@@ -75,9 +193,8 @@ void test_savedata_autoload_filesystem() {
         require(std::filesystem::file_size(directory / "DATA.BIN") == 4, "save written outside userdata");
         // F1 is newest, not the first/last slot in directory order.
         const auto time = std::chrono::sys_days(std::chrono::year(2024)/1/(i == 1 ? 3 : i == 2 ? 2 : 1));
-        // Reproduce an old build's stale folder date after overwriting DATA.BIN.
-        std::filesystem::last_write_time(directory, std::filesystem::file_time_type::clock::from_sys(
-            std::chrono::sys_days(std::chrono::year(2023)/1/(i+1))));
+        // Leave the directory timestamps in creation order. Discovery uses
+        // DATA.BIN because Windows may reject changes to a directory timestamp.
         std::filesystem::last_write_time(directory / "DATA.BIN",
             std::filesystem::file_time_type::clock::from_sys(time + std::chrono::hours(i)));
     }
@@ -106,10 +223,11 @@ void test_savedata_autoload_filesystem() {
     }
     require(utility(2, "S92F0") == 0 && m.load32(data) == 100, "explicit slot load regressed");
     require(utility(0, "S92F9") == 0x80110307u, "missing save must report no data");
-    const auto old_time = std::filesystem::last_write_time(root / "run/SAVEDATA/ULUS10160S92F0");
+    const auto slot_file = root / "run/SAVEDATA/ULUS10160S92F0/DATA.BIN";
+    const auto old_time = std::filesystem::last_write_time(slot_file);
     m.store32(data, 999);
     require(utility(1, "S92F0") == 0 &&
-            std::filesystem::last_write_time(root / "run/SAVEDATA/ULUS10160S92F0") > old_time,
+            std::filesystem::last_write_time(slot_file) > old_time,
             "overwriting a slot must refresh its timestamp for next startup");
     string(path, "MS0:PSP/SAVEDATA/ULUS10160S92F0/DATA.BIN");
     const auto file = call("IoFileMgrForUser", 0x109F50BC, {path, 1, 0});
@@ -118,6 +236,34 @@ void test_savedata_autoload_filesystem() {
     require(call("IoFileMgrForUser", 0x6A638D83, {file, data, 4}) == 4 && m.load32(data) == 999,
             "direct file read and utility save disagree");
     call("IoFileMgrForUser", 0x810C4BC3, {file});
+    const auto async_file = call("IoFileMgrForUser", 0x89AA9906, {path, 1, 0});
+    require(async_file < 0x80000000u, "asynchronous open failed");
+    require(call("IoFileMgrForUser", 0xA0B5A7C2, {async_file, data, 4}) == 0x80020329u,
+            "async read replaced an uncollected open result");
+    require(call("IoFileMgrForUser", 0xE23EEC33, {async_file, entry}) == 0 &&
+                m.load32(entry) == async_file && m.load32(entry + 4) == 0,
+            "async open did not return a 64-bit file descriptor");
+    m.store32(data, 0);
+    require(call("IoFileMgrForUser", 0xA0B5A7C2, {async_file, data, 4}) == 0 &&
+                call("IoFileMgrForUser", 0xE23EEC33, {async_file, entry}) == 0 &&
+                m.load32(entry) == 4 && m.load32(entry + 4) == 0 && m.load32(data) == 999,
+            "async read lost its completion or data");
+    require(call("IoFileMgrForUser", 0xE23EEC33, {async_file, entry}) == 0x8002032Au,
+            "async completion was returned twice");
+    require(call("IoFileMgrForUser", 0x71B19E77, {async_file, 0, 2, 0, 0}) == 0 &&
+                call("IoFileMgrForUser", 0x3251EA56, {async_file, entry}) == 0 &&
+                m.load32(entry) == 2 && m.load32(entry + 4) == 0,
+            "asynchronous seek was not available to poll");
+    require(call("IoFileMgrForUser", 0xFF5940B6, {async_file}) == 0 &&
+                call("IoFileMgrForUser", 0xE23EEC33, {async_file, entry}) == 0 &&
+                m.load32(entry) == 0 && m.load32(entry + 4) == 0,
+            "async close did not leave a collectible completion");
+    m.store32(data, 42);
+    require(utility(5, "") == 0 && m.read_c_string(param + 0x4C) == "S92F4",
+            "list save did not select the first slot supplied by the game");
+    m.store32(data, 0);
+    require(utility(4, "S92F4") == 0 && m.load32(data) == 42,
+            "list load did not recover the selected save");
     string(path, "disc0:/PSP/SAVEDATA/");
     const auto fd = call("IoFileMgrForUser", 0xB29DDF9C, {path});
     require(call("IoFileMgrForUser", 0xE3EB004C, {fd, entry}) == 1 &&
@@ -620,19 +766,61 @@ void test_ge_indexed_packed_frontend() {
         vcs::shutdown_ge_gpu_backend();
     }
 }
-void test_ge_raw_model_frontend() {
+#endif
+
+#if defined(VCS_TEST_VULKAN_GE) || defined(_WIN32)
+void set_raw_model_test_environment(const char *name, const char *value) {
+#ifdef _WIN32
+    require(_putenv_s(name, value) == 0, name);
+#else
+    require(setenv(name, value, 1) == 0, name);
+#endif
+}
+
+void test_ge_raw_model_frontend(int selected_case) {
     // Compare the real GE frontend in one binary with GPU model decode on/off.
     // Independent packed records cover integer/float attributes, eight bones,
     // all color encodings, direct/projective/environment UVs and all light types.
     constexpr unsigned vertices=0x08040000, indices=0x08070000, texture=0x08050000;
     constexpr std::array<unsigned,6> order{0,2,1,2,3,1};
-    struct Case { unsigned tc,color,normal,pos,weight,uv,light,update; };
-    const std::array<Case,12> cases{{
+    struct Case {
+        unsigned tc,color,normal,pos,weight,uv,light,update;
+        unsigned route_type{};
+    };
+    constexpr unsigned direct_textured = 6;
+    const std::array<Case,14> cases{{
         {1,0,1,2,0,0,0,0}, {2,4,2,1,0,0,1,7}, {3,5,3,3,0,0,2,3},
         {1,6,1,2,1,0,3,0}, {2,7,2,3,2,0,4,7}, {3,0,3,3,3,0,1,0},
         {1,7,1,2,1,1,0,0}, {2,4,2,3,2,2,1,7}, {3,6,3,3,3,3,2,1},
-        {1,5,0,2,0,4,3,2}, {2,7,1,2,1,5,0,0}, {3,0,2,3,2,5,4,0}}};
+        {1,5,0,2,0,4,3,2}, {2,7,1,2,1,5,0,0}, {3,0,2,3,2,5,4,0},
+        {1,0,1,2,0,direct_textured,1,0,0x000121},
+        {1,0,1,2,1,direct_textured,1,0,0x01c321}}};
+    require(selected_case < static_cast<int>(cases.size()), "raw model case is out of range");
+    set_raw_model_test_environment("PSPRECOMP_GE_GPU_HW_TRANSFORM", "1");
+    set_raw_model_test_environment("PSPRECOMP_GE_GPU_SKIP_SOFTWARE_RASTER", "1");
+#if defined(VCS_TEST_VULKAN_GE)
+    constexpr unsigned width=64, height=64;
+#else
+    set_raw_model_test_environment("PSPRECOMP_DX12_GE_READBACK", "1");
+    set_raw_model_test_environment("PSPRECOMP_DX12_ASYNC_WINDOW_COPY", "0");
+    vcs::VcsConfiguration config;
+    config.rendering.backend = vcs::RenderingBackend::DirectX12;
+    config.rendering.dx12_ge_color = true;
+    config.rendering.msaa = 1;
+    const char *mapped_flag = std::getenv("PSPRECOMP_DX12_MAPPED_FRAME_READBACK");
+    const bool check_mapped_readback = selected_case == 12 && mapped_flag && std::string_view(mapped_flag) == "1";
+    if (check_mapped_readback) {
+        config.rendering.internal_resolution_mode = vcs::InternalResolutionMode::Custom;
+        config.rendering.internal_width = 512;
+        config.rendering.internal_height = 272;
+    }
+    vcs::publish_graphics_configuration(config);
+    const auto dimensions = vcs::resolve_internal_resolution(config.rendering);
+    const unsigned width=dimensions.width, height=dimensions.height;
+#endif
+    bool images_match = true;
     for(unsigned ci=0;ci<cases.size();++ci) {
+        if (selected_case >= 0 && ci != static_cast<unsigned>(selected_case)) continue;
         const auto c=cases[ci];
         psprecomp::GuestMemory memory;
         const auto size=[](unsigned t) { return t==3?4u:t; };
@@ -645,9 +833,11 @@ void test_ge_raw_model_frontend() {
         offset=align(offset,size(c.pos));const unsigned pos=offset;offset+=3*size(c.pos);
         const unsigned stride=align(offset,std::max({size(c.tc),c.color?color_size:1u,
             c.normal?size(c.normal):1u,size(c.pos),c.weight?size(c.weight):1u}));
-        const unsigned index_type=ci%3,first=index_type==2?300:3,source_count=index_type?4:6;
+        const unsigned index_type=c.route_type?0:ci%3;
+        const unsigned first=index_type==2?300:3,source_count=index_type?4:6;
         const unsigned type=c.tc|(c.color<<2)|(c.normal<<5)|(c.pos<<7)|(c.weight<<9)|
             (index_type<<11)|(c.weight?7u<<14:0);
+        require(!c.route_type || type==c.route_type,"unexpected route VTYPE fixture");
         const auto scalar=[&](unsigned p,unsigned t,float v) {
             if(t==1) memory.store8(p,static_cast<unsigned>(static_cast<int>(v*128)));
             if(t==2) memory.store16(p,static_cast<unsigned>(static_cast<int>(v*32768)));
@@ -693,53 +883,135 @@ void test_ge_raw_model_frontend() {
             const auto textured=make_sprite_commands(texture);
             for(unsigned r:{0x1e,0xa0,0xa8,0xb8,0xc2,0xc3,0xc6,0xc7}) commands[r]=textured[r];
             reg(0xc9,0x100); // modulate, preserving lighting in this comparison
-            reg(0xc0,c.uv==5?2:(1|((c.uv-1)<<8)));reg(0xc1,0x0100);
+            const unsigned uv_command = c.uv == direct_textured ? 0 :
+                c.uv == 5 ? 2 : (1 | ((c.uv - 1) << 8));
+            reg(0xc0,uv_command);reg(0xc1,0x0100);
             for(unsigned i=0;i<4;++i)memory.store32(texture+i*4,0xff456789+i*0x122319);
         }
         vcs::GeTransformState transform;vcs::reset_ge_transform_state(transform);
         transform.world[0]=0.75f;transform.world[4]=0.75f;transform.world[8]=1.25f;
         transform.world[9]=0.0625f;transform.texture[11]=1;
         transform.bones[7*12+9]=0.125f;transform.bones[7*12+4]=0.75f;
+        const bool two_skinned_draws = c.route_type == 0x01c321;
+        const unsigned model_draw_count = two_skinned_draws ? 2 : 1;
         std::vector<std::byte> reference;
         for(unsigned gpu=0;gpu<2;++gpu) {
-            setenv("PSPRECOMP_GE_GPU_RAW_MODEL",gpu?"1":"0",1);
-            vcs::VulkanBackendConfiguration config;config.width=config.height=64;
-            config.async_readback=(ci%2)==1;
-            std::string error;require(vcs::initialize_vulkan_backend(config,error),error.c_str());
+            set_raw_model_test_environment("PSPRECOMP_GE_GPU_RAW_MODEL", gpu ? "1" : "0");
+            std::string error;
+#if defined(VCS_TEST_VULKAN_GE)
+            const bool async_readback = ci % 2 == 1;
+            vcs::VulkanBackendConfiguration config;
+            config.width = width;
+            config.height = height;
+            config.async_readback = async_readback;
+            const bool initialized = vcs::initialize_vulkan_backend(config, error);
+#else
+            constexpr bool async_readback = false;
+            const bool initialized = vcs::initialize_ge_gpu_backend(error);
+#endif
+            require(initialized, error.c_str());
+            require(vcs::ge_gpu_backend_raw_model_supported() == bool(gpu),
+                    "backend raw model capability did not follow the test setting");
             vcs::ge_gpu_backend_set_display_framebuffer(0);
             write_vertices();
             vcs::GeRenderStats stats{};
+            if (two_skinned_draws) {
+                // Flat shading takes the existing path before the two raw draws.
+                // A mixed frame exercises the base offset of the raw buffer view.
+                auto flat_commands = commands;
+                flat_commands[0x50] = ge_command(0x50, 0);
+                auto left = transform;
+                left.world[9] -= 0.5f;
+                require(vcs::render_ge_primitive(memory, flat_commands, left, vertices, 0,
+                                                 0x00030006, stats, error), error.c_str());
+            }
             require(vcs::render_ge_primitive(memory,commands,transform,vertices,index_type?indices:0,
                 0x00030006,stats,error),error.c_str());
-            // Guest is allowed to overwrite its stream immediately after PRIM.
-            // Backend must have snapshotted both records and per-draw constants.
+            if (two_skinned_draws) {
+                // Reuse the guest stream with other bytes and constants while the
+                // previous draw is still pending. Each model needs its own offsets.
+                for (unsigned i = 0; i < source_count; ++i) {
+                    memory.store8(vertices + i * stride + tc, 112);
+                }
+                auto second = transform;
+                second.world[9] += 0.5f;
+                require(vcs::render_ge_primitive(memory, commands, second, vertices, 0,
+                                                 0x00030006, stats, error), error.c_str());
+            }
+            // The backend must snapshot the vertex records before PRIM returns.
             std::fill_n(memory.raw_pointer(vertices,(first+source_count)*stride),(first+source_count)*stride,0);
             const bool ready=vcs::ge_gpu_backend_finish_color_frame(1);
-            if(config.async_readback) {
+            if(async_readback) {
                 require(!ready,"raw asynchronous submission unexpectedly read back immediately");
                 require(vcs::ge_gpu_backend_finish_color_frame(2),"raw asynchronous fence/readback failed");
             } else require(ready,"raw frontend frame failed");
             const auto report=vcs::ge_gpu_backend_report();
-            require(report.raw_model_draw_calls==gpu,"raw model gate did not select expected path");
-            require(report.staged_vertices==source_count,"raw upload omitted vertices from accounting");
+            if (report.raw_model_draw_calls != gpu * model_draw_count) {
+                throw std::runtime_error("raw model gate differs for case " + std::to_string(ci) +
+                    " with GPU=" + std::to_string(gpu) + " and draws=" +
+                    std::to_string(report.raw_model_draw_calls));
+            }
+            require(report.raw_model_vertices==gpu*source_count*model_draw_count,
+                    "raw upload omitted vertices from accounting");
+#if defined(VCS_TEST_VULKAN_GE)
+            const unsigned total_draw_count = model_draw_count + (two_skinned_draws ? 1 : 0);
+            require(report.staged_vertices==source_count*total_draw_count,"staged vertex count differs");
+#endif
             auto image=vcs::ge_gpu_backend_game_frame_rgba();
-            require(std::to_integer<unsigned>(image[(32*64+32)*4+3])>0,"raw test has no visible model");
+            require(image.size() == width * height * 4, "raw test has unexpected image dimensions");
+            const auto center = ((height / 2) * width + width / 2) * 4;
+            require(std::to_integer<unsigned>(image[center+3])>0,"raw test has no visible model");
+            if (two_skinned_draws) {
+                const auto left = ((height / 2) * width + width / 4) * 4;
+                const auto right = ((height / 2) * width + 3 * width / 4) * 4;
+                require(std::to_integer<unsigned>(image[left+3])>0,"ordinary draw missing before raw submission");
+                require(std::to_integer<unsigned>(image[right+3])>0,"second skinned draw lost its transform");
+            }
             if(!gpu)reference.assign(image.begin(),image.end());
             else {
                 unsigned max_delta=0,changed=0;
+                std::size_t max_delta_offset = 0;
                 for(unsigned i=0;i<image.size();++i) {
                     unsigned d=std::abs(int(std::to_integer<unsigned>(image[i]))-int(std::to_integer<unsigned>(reference[i])));
-                    max_delta=std::max(max_delta,d);changed+=d!=0;
+                    if (d > max_delta) {
+                        max_delta = d;
+                        max_delta_offset = i;
+                    }
+                    changed+=d!=0;
                 }
                 std::cout<<"raw-model parity case="<<ci<<" max_channel_delta="<<max_delta<<" changed="<<changed<<'\n';
                 // GPU pow/sqrt can move a rounded vertex color by one 8-bit unit.
                 // Coverage, UV sampling and geometry must still agree.
-                require(max_delta<=1,"GPU raw model differs from CPU reference");
+                if (max_delta > 1) {
+                    images_match = false;
+                    std::cout << "  max at " << (max_delta_offset / 4) % width << ','
+                              << (max_delta_offset / 4) / width << " channel=" << max_delta_offset % 4
+                              << " cpu=" << std::to_integer<unsigned>(reference[max_delta_offset])
+                              << " gpu=" << std::to_integer<unsigned>(image[max_delta_offset]) << '\n';
+                }
+                std::cout << std::flush;
             }
+#if !defined(VCS_TEST_VULKAN_GE)
+            if (check_mapped_readback) {
+                const auto first_address = reinterpret_cast<std::uintptr_t>(image.data());
+                std::vector<std::byte> snapshot(image.size());
+                require(vcs::ge_gpu_backend_copy_game_frame_rgba(snapshot), "mapped DX12 snapshot failed");
+                require(std::equal(image.begin(), image.end(), snapshot.begin()), "mapped DX12 snapshot differs");
+                write_vertices();
+                require(vcs::render_ge_primitive(memory, commands, transform, vertices, 0,
+                                                 0x00030006, stats, error), error.c_str());
+                require(vcs::ge_gpu_backend_finish_color_frame(2), "second mapped DX12 frame failed");
+                const auto second = vcs::ge_gpu_backend_game_frame_rgba();
+                require(reinterpret_cast<std::uintptr_t>(second.data()) != first_address,
+                        "DX12 did not swap mapped readback slots");
+                require(std::equal(second.begin(), second.end(), snapshot.begin(), snapshot.end()),
+                        "second mapped DX12 frame differs from the snapshot");
+            }
+#endif
             vcs::shutdown_ge_gpu_backend();
         }
     }
-    unsetenv("PSPRECOMP_GE_GPU_RAW_MODEL");
+    require(images_match,"GPU raw model differs from CPU reference");
 }
 
 #endif
@@ -1141,8 +1413,34 @@ void test_framebuffer_formats() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     try {
+#ifdef _WIN32
+        if (argc == 3 && std::string_view(argv[1]) == "--window-shutdown") {
+            test_window_shutdown(argv[2]);
+            require(!vcs::display_window_surface().window, "No HWND escapes the host scope");
+            return 0;
+        }
+#endif
+        if (argc == 2 && std::string_view(argv[1]) == "--savedata") {
+            test_savedata_autoload_filesystem();
+            return 0;
+        }
+#if defined(VCS_TEST_VULKAN_GE) || defined(_WIN32)
+        if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--ge-raw-model") {
+            int selected_case = -1;
+            if (argc == 3) {
+                const std::string_view argument(argv[2]);
+                const char *end = argument.data() + argument.size();
+                const auto parsed = std::from_chars(argument.data(), end, selected_case);
+                require(parsed.ec == std::errc{} && parsed.ptr == end && selected_case >= 0,
+                        "raw model case must be a nonnegative integer");
+            }
+            test_ge_raw_model_frontend(selected_case);
+            return 0;
+        }
+#endif
+        test_pal_pause_settings();
         for(const char *direction:{"0,-1","0.99267,-0.00756,-0.12062","0,0,1","0,0,-1","nan,0,0","0,0,0"}) {
             const auto b=vcs::detail::test_camera_basis(direction);
             auto dot=[](const auto &a,const auto &b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];};
@@ -1153,7 +1451,6 @@ int main() {
         test_texture_hash_validation();
 #if !defined(_WIN32)
         test_ge_indexed_packed_frontend();
-        test_ge_raw_model_frontend();
 #endif
         test_framebuffer_formats();
         test_ge_matrix_persistence();
@@ -1175,7 +1472,8 @@ int main() {
         test_ge_cull_face_state();
         test_ge_flat_shading_provoking_vertex();
         std::string error;
-        require(vcs::run_profile_self_tests(error), error.empty() ? "VCS profile self-test failed" : error.c_str());
+        if (!vcs::run_profile_self_tests(error))
+            throw std::runtime_error(error.empty() ? "VCS profile self-test failed" : error);
         test_savedata_autoload_filesystem();
         std::cout << "All VCS scheduler/callback/framebuffer tests passed.\n";
         return 0;

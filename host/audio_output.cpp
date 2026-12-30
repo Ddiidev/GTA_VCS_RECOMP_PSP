@@ -293,18 +293,46 @@ std::uint64_t guest_frame_for(const AudioState &state, std::uint64_t guest_time_
     return (delta * kSampleRate + 500000u) / 1000000u;
 }
 
-bool queue_one_block(AudioState &state) {
+template <typename Call>
+auto call_audio_backend(AudioAdvanceTiming *timing, Call call) {
+    if (!timing) return call();
+    struct CallTimer {
+        AudioAdvanceTiming &timing;
+        std::chrono::steady_clock::time_point start{std::chrono::steady_clock::now()};
+        ~CallTimer() {
+            timing.backend_ns += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count());
+            ++timing.backend_calls;
+        }
+    };
+    const CallTimer timer{*timing};
+    return call();
+}
+
+bool queue_one_block(AudioState &state, AudioAdvanceTiming *timing) {
     Block &block = state.blocks[state.next_block];
 #if defined(_WIN32)
-    if ((block.header.dwFlags & WHDR_PREPARED) != 0u) {
-        if ((block.header.dwFlags & WHDR_DONE) == 0u) return false;
-        (void)waveOutUnprepareHeader(state.device, &block.header, sizeof(WAVEHDR));
+    static const bool reuse_prepared_headers = [] {
+        const char *value = std::getenv("PSPRECOMP_AUDIO_REUSE_HEADERS");
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    const bool prepared = (block.header.dwFlags & WHDR_PREPARED) != 0u;
+    if (prepared && (block.header.dwFlags & WHDR_DONE) == 0u) return false;
+    const bool prepare_header = !prepared || !reuse_prepared_headers;
+    if (prepared && prepare_header) {
+        const MMRESULT result = call_audio_backend(timing, [&] {
+            return waveOutUnprepareHeader(state.device, &block.header, sizeof(WAVEHDR));
+        });
+        if (result != MMSYSERR_NOERROR) return false;
     }
+    // Keep the prepared header's address and PCM storage stable until it is
+    // unprepared. Every submission uses the same block length.
+    if (prepare_header) block.samples.resize(kBlockFrames * kOutputChannels);
 #else
     if (outstanding_blocks(state) >= kBlockCount) return false;
+    block.samples.resize(kBlockFrames * kOutputChannels);
 #endif
 
-    block.samples.resize(kBlockFrames * kOutputChannels);
     for (std::size_t frame = 0u; frame < kBlockFrames; ++frame) {
         const std::size_t slot =
             static_cast<std::size_t>((state.output_frame + frame) % kRingFrames) * kOutputChannels;
@@ -329,28 +357,37 @@ bool queue_one_block(AudioState &state) {
     if (mute_device) std::fill(block.samples.begin(), block.samples.end(), 0);
 
 #if defined(_WIN32)
-    block.header = WAVEHDR{};
-    block.header.lpData = reinterpret_cast<LPSTR>(block.samples.data());
-    block.header.dwBufferLength = static_cast<DWORD>(block.samples.size() * sizeof(std::int16_t));
-    const MMRESULT prepare_result =
-        waveOutPrepareHeader(state.device, &block.header, sizeof(WAVEHDR));
-    if (prepare_result != MMSYSERR_NOERROR) {
-        if (diagnostics_enabled())
-            std::cerr << "[audio-host] waveOutPrepareHeader failed code="
-                      << prepare_result << "\n";
-        return false;
+    if (prepare_header) {
+        block.header = WAVEHDR{};
+        block.header.lpData = reinterpret_cast<LPSTR>(block.samples.data());
+        block.header.dwBufferLength = static_cast<DWORD>(block.samples.size() * sizeof(std::int16_t));
+        const MMRESULT prepare_result = call_audio_backend(timing, [&] {
+            return waveOutPrepareHeader(state.device, &block.header, sizeof(WAVEHDR));
+        });
+        if (prepare_result != MMSYSERR_NOERROR) {
+            if (diagnostics_enabled())
+                std::cerr << "[audio-host] waveOutPrepareHeader failed code=" << prepare_result << "\n";
+            return false;
+        }
     }
-    const MMRESULT write_result = waveOutWrite(state.device, &block.header, sizeof(WAVEHDR));
+    const MMRESULT write_result = call_audio_backend(timing, [&] {
+        return waveOutWrite(state.device, &block.header, sizeof(WAVEHDR));
+    });
     if (write_result != MMSYSERR_NOERROR) {
         if (diagnostics_enabled())
             std::cerr << "[audio-host] waveOutWrite failed code=" << write_result << "\n";
-        (void)waveOutUnprepareHeader(state.device, &block.header, sizeof(WAVEHDR));
+        call_audio_backend(timing, [&] {
+            return waveOutUnprepareHeader(state.device, &block.header, sizeof(WAVEHDR));
+        });
         return false;
     }
 
 #else
-    if (SDL_QueueAudio(state.device, block.samples.data(),
-                      static_cast<Uint32>(block.samples.size() * sizeof(std::int16_t))) != 0) {
+    const int queue_result = call_audio_backend(timing, [&] {
+        return SDL_QueueAudio(state.device, block.samples.data(),
+            static_cast<Uint32>(block.samples.size() * sizeof(std::int16_t)));
+    });
+    if (queue_result != 0) {
         std::cerr << "[audio-host] SDL queue failed: " << SDL_GetError() << "\n";
         return false;
     }
@@ -364,9 +401,10 @@ bool queue_one_block(AudioState &state) {
         ? state.recovery_prebuffer_blocks : state.prebuffer_blocks;
     if (!state.playback_started && outstanding_blocks(state) >= target_blocks) {
 #if defined(_WIN32)
-        if (waveOutRestart(state.device) == MMSYSERR_NOERROR) {
+        const MMRESULT restart_result = call_audio_backend(timing, [&] { return waveOutRestart(state.device); });
+        if (restart_result == MMSYSERR_NOERROR) {
 #else
-        SDL_PauseAudioDevice(state.device, 0);
+        call_audio_backend(timing, [&] { SDL_PauseAudioDevice(state.device, 0); });
         {
 #endif
             state.playback_started = true;
@@ -379,7 +417,7 @@ bool queue_one_block(AudioState &state) {
     return true;
 }
 
-void advance_locked(AudioState &state, std::uint64_t guest_time_us) {
+void advance_locked(AudioState &state, std::uint64_t guest_time_us, AudioAdvanceTiming *timing) {
     if (!state.timeline_anchored || !state.opened) return;
     state.guest_now_us = std::max(state.guest_now_us, guest_time_us);
     std::size_t outstanding = outstanding_blocks(state);
@@ -389,9 +427,9 @@ void advance_locked(AudioState &state, std::uint64_t guest_time_us) {
             // a time leaves a permanent train of audible gaps. Pause the empty
             // device, build a deeper reserve, then resume continuous playback.
 #if defined(_WIN32)
-            (void)waveOutPause(state.device);
+            call_audio_backend(timing, [&] { return waveOutPause(state.device); });
 #else
-            SDL_PauseAudioDevice(state.device, 1);
+            call_audio_backend(timing, [&] { SDL_PauseAudioDevice(state.device, 1); });
 #endif
             ++state.underrun_rebuffers;
             state.playback_started = false;
@@ -436,7 +474,7 @@ void advance_locked(AudioState &state, std::uint64_t guest_time_us) {
         ? state.recovery_prebuffer_blocks : state.prebuffer_blocks;
     while (sealed_frame >= state.output_frame + kBlockFrames &&
            outstanding_blocks(state) < queue_target) {
-        if (!queue_one_block(state)) break;
+        if (!queue_one_block(state, timing)) break;
     }
 }
 
@@ -482,7 +520,7 @@ void audio_output_submit(std::span<const std::int16_t> pcm, std::uint32_t frames
     // Seal old timeline regions before adding the new buffer.  Once virtual
     // time has advanced past them no later PSP thread can legitimately submit
     // audio into those frames.
-    advance_locked(state, guest_time_us);
+    advance_locked(state, guest_time_us, nullptr);
 
     ChannelStream &stream = state.channels[channel];
     const std::uint64_t scheduled = guest_frame_for(state, start_time_us);
@@ -543,7 +581,7 @@ void audio_output_submit(std::span<const std::int16_t> pcm, std::uint32_t frames
     stream.last_guest_time_us = start_time_us;
     // A submission can make enough older samples complete to fill another
     // device block, so try once more after mixing it.
-    advance_locked(state, guest_time_us);
+    advance_locked(state, guest_time_us, nullptr);
     if (measure_submit) {
         const std::uint64_t submit_ns = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -554,12 +592,16 @@ void audio_output_submit(std::span<const std::int16_t> pcm, std::uint32_t frames
     }
 }
 
-void audio_output_advance(std::uint64_t guest_time_us) {
+void audio_output_advance(std::uint64_t guest_time_us, AudioAdvanceTiming *timing) {
+    if (timing) *timing = {};
     if (!audio_output_enabled()) return;
     AudioState &state = audio_state();
+    const auto lock_start = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::lock_guard<std::mutex> guard(state.mutex);
+    if (timing) timing->mutex_wait_ns = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lock_start).count());
     if (!state.opened) return;
-    advance_locked(state, guest_time_us);
+    advance_locked(state, guest_time_us, timing);
     if (summary_diagnostics_enabled() &&
         (state.last_summary_guest_us == 0u ||
          guest_time_us - state.last_summary_guest_us >= 2'000'000u)) {
@@ -682,7 +724,7 @@ void audio_output_submit(std::span<const std::int16_t>, std::uint32_t, bool,
                          std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
                          std::uint64_t, std::uint64_t) {}
 AudioOutputStatus audio_output_status() { return {}; }
-void audio_output_advance(std::uint64_t) {}
+void audio_output_advance(std::uint64_t, AudioAdvanceTiming *timing) { if (timing) *timing = {}; }
 void audio_output_reset_channel(std::uint32_t) {}
 void audio_output_pause(bool) {}
 void audio_output_shutdown() {}

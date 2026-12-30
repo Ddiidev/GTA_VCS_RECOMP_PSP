@@ -1,6 +1,7 @@
 #include "vcs_project2dfx.hpp"
 #include "vcs_project2dfx_lights.hpp"
 #include "ge_gpu_backend.hpp"
+#include "ge_renderer.hpp"
 #include "psprecomp/runtime.hpp"
 
 #include <algorithm>
@@ -9,6 +10,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -30,8 +32,9 @@ namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
 constexpr std::uint32_t kGpGameTimer = 0x1D64u;
-constexpr std::uint32_t kGpClockHours = 0x1DE0u;
-constexpr std::uint32_t kGpClockMinutes = 0x1DE1u;
+// The game clock lives in region-specific global PSP RAM. The render
+// callback's GP is thread-local and points at a different block.
+std::uint32_t g_game_clock_hours_address = 0x08BB3B40u;
 
 constexpr std::uint32_t kHeliHeight1 = 0x08B01D50u;
 constexpr std::uint32_t kHeliHeight2 = 0x08B01DA0u;
@@ -418,9 +421,10 @@ bool traffic_visible(const project2dfx_data::LodLight&l,std::uint32_t minute){
     return (green&&red_window)||(red&&green_window);
 }
 
-std::pair<std::uint32_t,std::uint32_t> guest_clock(psprecomp::GuestMemory&mem,std::uint32_t gp,std::uint64_t vb){
-    if(gp && mem.contains(gp+kGpClockHours,2u)){
-        const auto h=std::uint32_t(mem.load8(gp+kGpClockHours));const auto m=std::uint32_t(mem.load8(gp+kGpClockMinutes));
+std::pair<std::uint32_t,std::uint32_t> guest_clock(psprecomp::GuestMemory&mem,std::uint64_t vb){
+    if(mem.contains(g_game_clock_hours_address,2u)){
+        const auto h=std::uint32_t(mem.load8(g_game_clock_hours_address));
+        const auto m=std::uint32_t(mem.load8(g_game_clock_hours_address+1u));
         if(h<24u&&m<60u)return {h,m};
     }
     const std::uint64_t mins=(vb/60u)%1440u;return {std::uint32_t(mins/60u),std::uint32_t(mins%60u)};
@@ -665,7 +669,13 @@ void project2dfx_observe_camera(const std::array<float,12>&view,const std::array
         c.depth_function_weights[depth_function]+=vertex_weight;
 }
 
+void project2dfx_set_game_clock_address(std::uint32_t address) noexcept {
+    if (address != 0u) g_game_clock_hours_address = address;
+}
+
 void project2dfx_render_frame(psprecomp::GuestMemory &memory,std::uint32_t guest_gp,std::uint64_t vblank,std::uint32_t display_framebuffer) noexcept{
+    const auto [h,m]=guest_clock(memory,vblank);
+    ge_renderer_set_game_clock(h,m);
     if(!g_cfg.enabled||g_last_rendered_vblank==vblank||!ge_gpu_backend_graphics_ready())return;
     g_last_rendered_vblank=vblank;
     CameraSnapshot chosen{};
@@ -691,7 +701,7 @@ void project2dfx_render_frame(psprecomp::GuestMemory &memory,std::uint32_t guest
     // when the first eligible GE draw arrived.
     if(!chosen.sprite_camera_valid&&
        !original_project2dfx_camera(memory,sprite_view,cam))return;
-    auto [h,m]=guest_clock(memory,guest_gp,vblank);const auto timer=guest_timer(memory,guest_gp,vblank);
+    const auto timer=guest_timer(memory,guest_gp,vblank);
     render_lod_lights(memory,guest_gp,chosen,sprite_view,cam,h,m,timer);
     render_stars(memory,guest_gp,chosen,sprite_view,cam,h,m);
     const auto elapsed=std::chrono::duration_cast<std::chrono::nanoseconds>(

@@ -27,27 +27,43 @@ int main() {
         const char *no_args[]{"VCSNative.exe"};
         const vcs::BootstrapPaths automatic =
             vcs::resolve_bootstrap_paths(1, no_args, temp);
-        require(automatic.discovered_from_psp_data,
+        require(automatic.source == vcs::BootstrapSource::Adjacent,
                 "no-argument launch did not select PSP_DATA");
         require(automatic.game_root == temp / "PSP_DATA",
                 "no-argument launch selected the wrong asset root");
 
+        const auto alternate = temp / std::filesystem::path(u8"Dados no SSD 日本語");
+        std::filesystem::create_directories(alternate / "PSP_GAME/USRDIR");
+        for (const auto &configured_path : {alternate, alternate.filename()}) {
+            const auto utf8 = configured_path.u8string();
+            const auto configured = vcs::resolve_bootstrap_paths(1, no_args, temp,
+                                                                 std::string(utf8.begin(), utf8.end()));
+            require(configured.source == vcs::BootstrapSource::Configuration &&
+                        configured.game_root == alternate,
+                    "configured path did not override adjacent PSP_DATA");
+        }
+
         const char *explicit_args[]{"VCSNative.exe", "--game-root", "custom/root"};
         const vcs::BootstrapPaths explicit_paths =
-            vcs::resolve_bootstrap_paths(3, explicit_args, temp);
-        require(!explicit_paths.discovered_from_psp_data,
-                "explicit command line unexpectedly selected PSP_DATA");
+            vcs::resolve_bootstrap_paths(3, explicit_args, temp, "\xFF");
+        require(explicit_paths.source == vcs::BootstrapSource::CommandLine,
+                "explicit command line did not override the configured path");
         require(explicit_paths.game_root == std::filesystem::path("custom/root"),
                 "explicit game root was not preserved");
 
-        const auto rejects = [&](int argc, const char *const *argv) {
-            try { (void)vcs::resolve_bootstrap_paths(argc, argv, temp); }
+        const auto rejects = [&](int argc, const char *const *argv, std::string_view configured = {}) {
+            try { (void)vcs::resolve_bootstrap_paths(argc, argv, temp, configured); }
             catch (const std::exception &) { return true; }
             return false;
         };
         const char *old_args[]{"VCSNative", "game.elf", "root"};
         require(rejects(3, old_args), "old ELF syntax silently treated as resources");
         require(rejects(2, explicit_args), "missing game-root value accepted");
+        require(rejects(1, no_args, "missing SSD path"), "invalid configured path silently selected another copy");
+#ifdef _WIN32
+        require(rejects(1, no_args, "X:drive-relative"), "drive-relative configured path used an implicit directory");
+        require(rejects(1, no_args, "\xFF"), "non-UTF-8 configured path was accepted");
+#endif
 
         std::filesystem::remove_all(temp);
         require(rejects(1, no_args), "missing resource root accepted");

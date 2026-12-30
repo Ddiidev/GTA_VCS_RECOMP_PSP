@@ -18,6 +18,7 @@ constexpr std::uint32_t kPadLeftShoulder1 = 0x0Au;
 
 std::atomic<bool> g_accelerate{false};
 std::atomic<bool> g_brake{false};
+std::atomic<int> g_player_vehicle_context{-1};
 
 // Counts reads of the vehicle control accessors; see vcs_player_in_vehicle.
 std::atomic<std::uint64_t> g_vehicle_reads{0u};
@@ -58,6 +59,8 @@ void vcs_note_vehicle_control_read() noexcept {
 }
 
 bool vcs_player_in_vehicle() noexcept {
+    const int game_context = g_player_vehicle_context.load(std::memory_order_relaxed);
+    if (game_context >= 0) return game_context != 0;
     // Called from the input poll, so the poll itself is the clock: remember the
     // count and how many polls ago it last moved.
     static std::uint64_t last_seen = 0u;
@@ -70,6 +73,10 @@ bool vcs_player_in_vehicle() noexcept {
         ++quiet_polls;
     }
     return quiet_polls < kVehicleHoldPolls;
+}
+
+void vcs_set_player_vehicle_context(bool driving) noexcept {
+    g_player_vehicle_context.store(driving ? 1 : 0, std::memory_order_relaxed);
 }
 
 } // namespace vcs

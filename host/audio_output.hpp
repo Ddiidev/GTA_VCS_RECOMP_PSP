@@ -27,13 +27,19 @@ struct AudioOutputStatus {
     std::uint64_t guest_frame{}, output_frame{}, device_frames{}, latency_frames{};
     std::uint64_t backlog_frames_discarded{}, late_frames{}, resyncs{}, underruns{};
 };
+// Optional wall-time breakdown for one audio_output_advance call.
+struct AudioAdvanceTiming {
+    std::uint64_t mutex_wait_ns{};
+    std::uint64_t backend_ns{};
+    std::uint32_t backend_calls{};
+};
 // Host queue plus not-yet-submitted mix, excluding OS/device hardware latency.
 [[nodiscard]] AudioOutputStatus audio_output_status();
 
 // Seal and queue audio whose guest time is safely in the past.  Call this from
 // the vblank path even on frames where the game submitted no new audio so the
 // native device keeps receiving silence rather than underrunning.
-void audio_output_advance(std::uint64_t guest_time_us);
+void audio_output_advance(std::uint64_t guest_time_us, AudioAdvanceTiming *timing = nullptr);
 
 // Forget stream/resampler continuity for one PSP channel (release/re-reserve).
 void audio_output_reset_channel(std::uint32_t channel);

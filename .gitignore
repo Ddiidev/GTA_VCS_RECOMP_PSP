@@ -15,6 +15,9 @@ EBOOT_DECRYPTED.*
 /cmake-build-*/
 /work/
 /docs/
+/TASK/
+/last-session.md
+/tools/windows-deps/
 CMakeUserPresets.json
 .DS_Store
 __pycache__/
