@@ -29,7 +29,8 @@ def link(target, path):
         else:
             raise RuntimeError(f'Refusing to replace a local file: {path}')
     try:
-        path.symlink_to(os.path.relpath(target, path.parent), target_is_directory=target.is_dir())
+        path.symlink_to(os.path.relpath(target.resolve(), path.parent.resolve()),
+                        target_is_directory=target.is_dir())
         return
     except OSError:
         if os.name != 'nt':
