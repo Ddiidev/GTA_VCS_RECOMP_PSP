@@ -1,7 +1,7 @@
 # VCSNative
 
-VCSNative is a native port of the US PSP release of **Grand Theft Auto: Vice
-City Stories** (`ULUS10160`, version `1.03`). The original Allegrex executable
+VCSNative is a native port of the PSP game **Grand Theft Auto: Vice
+City Stories**. The original Allegrex executable
 is translated to C++ ahead of time and runs on a small PSP compatibility
 runtime. The renderer, audio, input, save-data support and graphics menu are
 implemented on the host.
@@ -12,21 +12,73 @@ replacement, 30/60/unlimited frame-rate modes and fixes for several pieces of
 game logic that used to run too quickly above 30 FPS. Press **F10** in game to
 open the graphics settings.
 
-This repository does not contain a disc image or the game's original assets.
-You need your own copy of the US `1.03` PSP release. Other regions and revisions
-are not supported.
+Supply your own game data. The importer and checksum manifests support both the US
+release (`ULUS10160 1.03`) and the European release (`ULES00502 1.02`). Keep the
+resources, generated code and bootstrap image from the same revision.
+
+For the clean build-from-ISO guide (Option 2 — no game data shipped in
+releases), see [SETUP_FROM_ISO.md](SETUP_FROM_ISO.md). To let any AI
+coding agent run the setup step by step, use the copy-paste prompt in
+[AI_AGENT_SETUP_PROMPT.md](AI_AGENT_SETUP_PROMPT.md).
 
 ## Build
 
 Clone the repository and install the host dependencies.
 
-On macOS:
+### Apple Silicon Macs
+
+Use a native arm64 terminal on a Mac with an Apple M-series chip. Install
+the Xcode Command Line Tools and Homebrew. Verify that `xcrun` finds the
+macOS SDK, then install the build and runtime dependencies.
 
 ```sh
-brew install llvm@21 cmake ninja pkgconf sdl2 ffmpeg libpng \
+uname -m
+xcrun --sdk macosx --show-sdk-path
+brew install llvm@21 cmake ninja pkgconf python sdl2-compat ffmpeg libpng \
   vulkan-headers vulkan-loader molten-vk glslang
-brew install --cask ppsspp-emulator
 ```
+
+The importer and game use [LLVM Clang 21](https://formulae.brew.sh/formula/llvm@21)
+with the SDK's libc++ headers. If you set `CXX`, point it to that version of
+`clang++`. Leave the generated code optimized. Apple Clang 17 has a known
+failure in generated unit 0143. SDL handles the window, input and audio.
+[MoltenVK](https://formulae.brew.sh/formula/molten-vk) runs the Vulkan renderer
+on Metal.
+
+#### Using a checkout prepared on Windows
+
+Start with the matching project sources on the Mac. A Git checkout omits
+the following local files, so bring them from your own prepared installation.
+
+- `game/generated/`, including the registry and all generated units
+- `game/bootstrap/metadata.json` and `game/bootstrap/initial-memory.bin`
+- `assets/game/PSP_GAME/USRDIR/` or `assets/game/USRDIR/`, including the movies
+
+The built-in image allows startup without `SYSDIR`. Keep the HD texture pack in
+`textures/hdtextures/` when enabled. Leave Windows binaries, build caches and
+Windows INI files behind. Use a fresh build directory on the Mac. Run these
+commands from the repository root.
+
+```sh
+bash tools/build.sh
+python3 tools/smoke_test.py --without-eboot --require-vulkan
+```
+
+The build runs CTest and prepares `run/VCSNative.app`. Keep the app inside
+the checkout because it links to game data, the world cache and `userdata/`.
+Launch with `Start VCS.command` or `python3 launch.py`. Rebuilds preserve
+settings and saves. When the original dump starts at `USRDIR`, the build adds
+the missing directory level under `run/game-data/` and leaves the dump intact.
+
+The smoke test runs one muted instance with a 180-second limit. It checks the
+game revision, Vulkan frames and draws, and settings and save integrity. See
+`work/smoke/smoke.json` and `smoke.log`. Add `--visible` to check presentation
+in a window. Verify F10, controller input and audible sound during a normal
+launch on the Mac. The Windows cross-build checks leave those native checks
+open. To inspect a Mac executable on either host without running it, use
+`python3 tools/check_macos.py <path-to-VCSNative>`.
+
+### Linux
 
 On Debian or Ubuntu Linux:
 
@@ -36,12 +88,15 @@ sudo apt install clang cmake ninja-build pkg-config python3 libarchive-tools \
   libswresample-dev libswscale-dev libvulkan-dev glslang-tools
 ```
 
-Install [PPSSPP](https://www.ppsspp.org/download/) as well, then prepare the
-checkout from your ISO:
+### First import from an ISO
+
+Install [PPSSPP](https://www.ppsspp.org/download/) for the initial import
+(`brew install --cask ppsspp-emulator` on macOS, `winget install --id PPSSPPTeam.PPSSPP -e` on Windows).
+Put your US `1.03` or EU `1.02` ISO/CSO inside `ISO/` (or pass its path directly):
 
 ```sh
 cd VCSNative
-python3 tools/import_game.py "/path/to/Grand Theft Auto - Vice City Stories.iso"
+python3 tools/import_game.py
 ```
 
 The importer checks the game revision, extracts the files needed at runtime and
@@ -55,6 +110,8 @@ Rebuild later with:
 ```sh
 bash tools/build.sh
 ```
+
+### Windows
 
 On Windows, the launcher runs `VCSNative.exe` for Vulkan. To build the
 DirectX 12 alternative, configure a separate build directory with

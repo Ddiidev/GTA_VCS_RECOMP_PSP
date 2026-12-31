@@ -360,7 +360,11 @@ void install_world_lod(psprecomp::Runtime &runtime) {
     const auto directory=world_lod_cache_directory();
     if (directory.empty()) return;
     state=State{};state.directory=directory;
-    if (!runtime.has_function(kRender) || runtime.has_function(kReturn)) throw std::runtime_error("World LOD hook address unavailable");
+    if (!runtime.has_function(kRender) || runtime.has_function(kReturn)) {
+        std::cerr << "[world-lod] native world LOD cache disabled (hook address unavailable for this image)\n";
+        state = State{};
+        return;
+    }
     runtime.register_function(kRender,render,"vcs_native_world_render");
     runtime.register_function(kReturn,render_return,"vcs_native_world_return");
     runtime.register_function(0x08ABE57C,allocate_commands,"vcs_native_world_commands");

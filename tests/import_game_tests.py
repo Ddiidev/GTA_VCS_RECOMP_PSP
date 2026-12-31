@@ -4,10 +4,12 @@
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools/import_game.py"
@@ -56,12 +58,72 @@ def make_sfo(values: dict[str, str]) -> bytes:
 
 
 class ImportGameTests(unittest.TestCase):
+    def test_macos_import_uses_the_games_apple_silicon_configuration(self):
+        with tempfile.TemporaryDirectory(prefix="VCS import ") as tmp:
+            build = Path(tmp)
+            suffix = ".exe" if os.name == "nt" else ""
+            (build / "tools/recompiler").mkdir(parents=True)
+            (build / f"tools/recompiler/vcs_recomp{suffix}").touch()
+            (build / f"vcs_export_boot_image{suffix}").touch()
+            for platform in ("darwin", "linux", "win32"):
+                with self.subTest(platform=platform), patch.object(IMPORT.sys, "platform", platform), \
+                        patch.object(IMPORT.shutil, "which", side_effect=lambda name: name), \
+                        patch.object(IMPORT, "run") as invoke:
+                    IMPORT.configure_import_tools(build, 2)
+                    command = invoke.call_args_list[0].args[0]
+                    if platform == "darwin":
+                        self.assertEqual(command[1:3], ["-C", str(IMPORT.ROOT / "cmake/AppleSilicon.cmake")])
+                    else:
+                        self.assertNotIn("-C", command)
+                    self.assertIn("-DVCS_IMPORT_ONLY=ON", command)
+
     def test_reads_identity_from_param_sfo(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "PARAM.SFO"
             path.write_bytes(make_sfo({"DISC_ID": "ULUS10160", "DISC_VERSION": "1.03"}))
             self.assertEqual(IMPORT.read_param_sfo(path)["DISC_ID"], "ULUS10160")
             self.assertEqual(IMPORT.read_param_sfo(path)["DISC_VERSION"], "1.03")
+
+    def test_validate_game_identity_accepts_us_and_eu_revisions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "PSP_GAME").mkdir(parents=True)
+            for disc_id, version in (("ULUS10160", "1.03"), ("ULES00502", "1.02")):
+                (root / "PSP_GAME/PARAM.SFO").write_bytes(
+                    make_sfo({"DISC_ID": disc_id, "DISC_VERSION": version}))
+                revision = IMPORT.validate_game_identity(root)
+                self.assertEqual(revision["label"], f"{disc_id} {version}")
+                self.assertTrue((IMPORT.ROOT / str(revision["manifest"])).is_file())
+            (root / "PSP_GAME/PARAM.SFO").write_bytes(
+                make_sfo({"DISC_ID": "ULJM00000", "DISC_VERSION": "1.00"}))
+            with self.assertRaises(IMPORT.ImportFailure):
+                IMPORT.validate_game_identity(root)
+
+    def test_resolve_default_game_input_picks_single_iso_from_folder(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            original_root = IMPORT.ROOT
+            try:
+                IMPORT.ROOT = Path(temporary)
+                with self.assertRaises(IMPORT.ImportFailure):
+                    IMPORT.resolve_default_game_input(None)
+                (IMPORT.ROOT / "ISO").mkdir()
+                iso = IMPORT.ROOT / "ISO/game.iso"
+                iso.write_bytes(b"iso")
+                self.assertEqual(IMPORT.resolve_default_game_input(None), iso.resolve())
+                (IMPORT.ROOT / "ISO/second.cso").write_bytes(b"cso")
+                with self.assertRaises(IMPORT.ImportFailure):
+                    IMPORT.resolve_default_game_input(None)
+            finally:
+                IMPORT.ROOT = original_root
+
+    def test_find_extractor_recognizes_windows_7z_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            seven_zip = Path(temporary) / "7z.exe"
+            seven_zip.write_bytes(b"exe")
+            with patch.object(IMPORT.shutil, "which",
+                              side_effect=lambda name: str(seven_zip) if name == "7z" else None):
+                command = IMPORT.find_extractor(Path("game.iso"))
+                self.assertEqual(Path(command[0]).stem.lower(), "7z")
 
     def test_locates_both_extracted_directory_shapes(self):
         with tempfile.TemporaryDirectory() as temporary:
