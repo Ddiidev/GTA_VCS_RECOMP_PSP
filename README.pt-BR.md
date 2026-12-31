@@ -11,11 +11,13 @@ Em vez de emular a CPU do PSP em tempo real, o jogo é traduzido para C++ na sua
 
 ## Prints do jogo em execução
 
-| Gameplay (Windows DX12 — 1080p, `FPS 60.0`) | Pôr do sol (a pé, `FPS 22.2`) |
+| Windows DX12 — 1080p (`FPS 60.0`) | Rua da cidade — 1080p com texturas HD |
 | --- | --- |
-| ![GTA Vice City Stories rodando a 60.0 FPS](screenshots/gameplay-dx12-60fps.png) | ![Iluminação de pôr do sol no forte com FPS 22.2](screenshots/gameplay-sunset-lighting.png) |
+| ![GTA Vice City Stories rodando a 60.0 FPS](screenshots/gameplay-dx12-60fps.png) | ![Dirigindo em Vice City em 1080p com texturas HD](screenshots/gameplay-city-hd.png) |
 
-![Painel de configurações gráficas F10](screenshots/graphics-settings-f10.png)
+| Menu gráfico Windows DX12 (`Opções → Gráficos`) | Painel SDL/Vulkan macOS / Linux (**F10**) |
+| --- | --- |
+| ![Menu gráfico Windows DX12 com FSR, DLSS e Geração de quadros](screenshots/graphics-settings-windows-dx12.png) | ![Painel F10 SDL/Vulkan usado no macOS e Linux](screenshots/graphics-settings-sdl.png) |
 
 ## ISOs compatíveis
 

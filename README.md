@@ -11,11 +11,13 @@ Instead of emulating the PSP CPU at runtime, the original game executable is tra
 
 ## Screenshots
 
-| Gameplay (Windows DX12 — 1080p, `FPS 60.0`) | Sunset lighting (on foot, `FPS 22.2`) |
+| Windows DX12 — 1080p (`FPS 60.0`) | City street — 1080p HD textures |
 | --- | --- |
-| ![GTA Vice City Stories running at 60.0 FPS](screenshots/gameplay-dx12-60fps.png) | ![Sunset lighting at Fort Baxter showing FPS 22.2](screenshots/gameplay-sunset-lighting.png) |
+| ![GTA Vice City Stories running at 60.0 FPS](screenshots/gameplay-dx12-60fps.png) | ![Driving in Vice City at 1080p with HD textures](screenshots/gameplay-city-hd.png) |
 
-![In-game F10 Graphics settings panel](screenshots/graphics-settings-f10.png)
+| Windows DX12 graphics menu (`Opções → Gráficos`) | macOS / Linux SDL/Vulkan panel (**F10**) |
+| --- | --- |
+| ![Windows DX12 graphics settings menu with FSR, DLSS, and Frame Generation](screenshots/graphics-settings-windows-dx12.png) | ![SDL/Vulkan F10 graphics settings panel for macOS and Linux](screenshots/graphics-settings-sdl.png) |
 
 ## Compatible ISOs
 
