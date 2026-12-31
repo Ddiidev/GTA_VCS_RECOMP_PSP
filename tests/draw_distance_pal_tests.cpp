@@ -26,7 +26,6 @@ int main() {
         memory.store32(getter, 0x03E00008u); memory.store32(getter + 4u, 0xC780EA80u);
         memory.store32(gp - 5504u, std::bit_cast<std::uint32_t>(0.8f));
         memory.store8(gp - 7080u, 1u); // Yield at the next foreign camera-mode query.
-#if defined(VCS_GE_DX12)
         psprecomp::register_generated_unit_80(runtime);
         constexpr std::uint32_t setup = 0x08946490u, thresholds = 0x089464A0u;
         constexpr std::uint32_t eu_camera = 0x08BC81F0u, stack = 0x09100000u;
@@ -65,19 +64,16 @@ int main() {
         };
         const auto stock = visibility(false, 0);
         const auto special = visibility(false, 37);
-#endif
         vcs::install_draw_distance_patch(runtime, {});
 
         vcs::VcsConfiguration config{};
         for (float multiplier : {1.0f, 2.0f, 10.0f, 1.0f}) {
             config.draw_distance = {2.0f, multiplier};
             vcs::publish_graphics_configuration(config);
-#if defined(VCS_GE_DX12)
             auto expected = stock;
             for (unsigned i = 0; i < 5; ++i) expected[i] *= multiplier * multiplier;
             require(visibility(true, 0) == expected, "PAL vehicle LOD must scale only five squared distances");
             require(visibility(true, 37).back() == special.back(), "special camera threshold changed");
-#endif
             memory.store32(camera + 1960u, std::bit_cast<std::uint32_t>(1.25f));
             psprecomp::AllegrexContext ctx{};
             ctx.gpr[28] = gp; ctx.gpr[16] = camera; ctx.fpr[0] = 500.0f;

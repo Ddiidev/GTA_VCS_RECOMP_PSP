@@ -52,6 +52,21 @@ foreach(pass flow interpolate)
         DEPENDS "${VCS_PROFILE_DIR}/graphics/shaders/ge_frame_generation.comp"
         VERBATIM)
 endforeach()
+add_custom_command(OUTPUT "${PSPRECOMP_SHADER_DIR}/ge_clouds_vert_spv.hpp"
+    COMMAND "${PSPRECOMP_GLSLANG}" -V --target-env vulkan1.1
+        "${VCS_PROFILE_DIR}/graphics/shaders/ge_clouds.vert" --vn psp_ge_clouds_vert_spv
+        -o "${PSPRECOMP_SHADER_DIR}/ge_clouds_vert_spv.hpp"
+    DEPENDS "${VCS_PROFILE_DIR}/graphics/shaders/ge_clouds.vert"
+    VERBATIM)
+foreach(pass march resolve composite)
+    string(TOUPPER "${pass}" pass_macro)
+    add_custom_command(OUTPUT "${PSPRECOMP_SHADER_DIR}/ge_clouds_${pass}_spv.hpp"
+        COMMAND "${PSPRECOMP_GLSLANG}" -V --target-env vulkan1.1 "-DCLOUD_${pass_macro}=1"
+            "${VCS_PROFILE_DIR}/graphics/shaders/ge_clouds.frag" --vn "psp_ge_clouds_${pass}_spv"
+            -o "${PSPRECOMP_SHADER_DIR}/ge_clouds_${pass}_spv.hpp"
+        DEPENDS "${VCS_PROFILE_DIR}/graphics/shaders/ge_clouds.frag"
+        VERBATIM)
+endforeach()
 add_library(vcs_vulkan STATIC
     "${VCS_PROFILE_DIR}/graphics/ge_gpu_backend_vulkan.cpp"
     "${PSPRECOMP_SHADER_DIR}/ge_vert_spv.hpp"
@@ -62,8 +77,13 @@ add_library(vcs_vulkan STATIC
     "${PSPRECOMP_SHADER_DIR}/ge_motion_spv.hpp"
     "${PSPRECOMP_SHADER_DIR}/ge_fg_flow_spv.hpp"
     "${PSPRECOMP_SHADER_DIR}/ge_fg_interpolate_spv.hpp"
+    "${PSPRECOMP_SHADER_DIR}/ge_clouds_vert_spv.hpp"
+    "${PSPRECOMP_SHADER_DIR}/ge_clouds_march_spv.hpp"
+    "${PSPRECOMP_SHADER_DIR}/ge_clouds_resolve_spv.hpp"
+    "${PSPRECOMP_SHADER_DIR}/ge_clouds_composite_spv.hpp"
     "${VCS_PROFILE_DIR}/graphics/vulkan_dlss.cpp"
-    "${VCS_PROFILE_DIR}/graphics/vulkan_fsr.cpp")
+    "${VCS_PROFILE_DIR}/graphics/vulkan_fsr.cpp"
+    "${VCS_PROFILE_DIR}/graphics/vcs_hdr_post.cpp")
 target_include_directories(vcs_vulkan PUBLIC "${PROJECT_SOURCE_DIR}/runtime/include" "${VCS_PROFILE_DIR}/host" "${VCS_PROFILE_DIR}/graphics")
 target_include_directories(vcs_vulkan PRIVATE "${PSPRECOMP_SHADER_DIR}" ${Vulkan_INCLUDE_DIRS})
 set(VCS_DLSS_SDK_DIR "" CACHE PATH "Optional NVIDIA DLSS SDK v310.9.16 directory")
@@ -124,10 +144,18 @@ endfunction()
 
 if(PSPRECOMP_BUILD_PROFILE_TESTS)
     add_executable(vcs_vulkan_tests "${VCS_PROFILE_DIR}/tests/vulkan_backend_tests.cpp"
+        "${VCS_PROFILE_DIR}/graphics/texture_replacements.cpp"
+        "${VCS_PROFILE_DIR}/graphics/graphics_settings.cpp"
+        "${VCS_PROFILE_DIR}/graphics/vcs_draw_distance_patch.cpp"
         "${VCS_PROFILE_DIR}/host/vcs_config.cpp"
         "${VCS_PROFILE_DIR}/host/vcs_camera_input.cpp"
         "${VCS_PROFILE_DIR}/host/vcs_vehicle_input.cpp")
-    target_link_libraries(vcs_vulkan_tests PRIVATE vcs_vulkan)
+    target_link_libraries(vcs_vulkan_tests PRIVATE vcs_vulkan psprecomp_core)
+    if(WIN32)
+        target_link_libraries(vcs_vulkan_tests PRIVATE windowscodecs)
+    else()
+        target_link_libraries(vcs_vulkan_tests PRIVATE ${PNG_LIBRARIES})
+    endif()
     vcs_stage_upscalers(vcs_vulkan_tests)
     add_test(NAME vcs_vulkan_tests COMMAND vcs_vulkan_tests)
 endif()

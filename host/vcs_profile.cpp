@@ -718,14 +718,16 @@ const VirtualDiscFile *register_virtual_disc_file(const std::filesystem::path &p
     VirtualDiscFile item{};
     item.native_path = path;
 #ifdef _WIN32
-    if (vcs_configuration().rendering.backend == RenderingBackend::DirectX12 &&
+    const auto backend = vcs_configuration().rendering.backend;
+    if ((backend == RenderingBackend::DirectX12 || backend == RenderingBackend::Vulkan) &&
         path.lexically_relative(root).generic_string().starts_with("PSP_GAME/USRDIR/")) {
         try {
             if (!file_table.preload) {
                 MEMORYSTATUSEX memory{};
                 memory.dwLength = sizeof(memory);
                 const bool ample = GlobalMemoryStatusEx(&memory) && memory.ullAvailPhys >= (5ull << 30);
-                const auto *setting = std::getenv("PSPRECOMP_DX12_DISC_PRELOAD");
+                const auto *setting = std::getenv("PSPRECOMP_DISC_PRELOAD");
+                if (!setting) setting = std::getenv("PSPRECOMP_DX12_DISC_PRELOAD");
                 const bool enabled = ample && (!setting || std::strcmp(setting, "0") != 0);
                 file_table.preload = std::make_unique<DiscPreload>(enabled ? (1ull << 30) : 0u);
             }
@@ -1259,22 +1261,20 @@ void reset_graphics_clock() {
 // frame. Keep their original scheduling until that boundary. Once gameplay
 // starts, draw-list dispatches must never advance the simulation clock.
 void start_pal_gameplay_clock(psprecomp::Runtime &rt) {
-#ifdef _WIN32
     if (pal_realtime_gameplay || !frame_limit_enabled()) return;
     static const bool automatic = std::getenv("PSPRECOMP_REALTIME_CAPPED") == nullptr;
     const auto &config = vcs_configuration();
-    if (!automatic || !config.initialized || config.rendering.backend != RenderingBackend::DirectX12)
+    if (!automatic || !config.initialized ||
+        (config.rendering.backend != RenderingBackend::DirectX12 &&
+         config.rendering.backend != RenderingBackend::Vulkan))
         return;
     pal_realtime_gameplay = true;
     reset_graphics_clock();
     if (!patches::install_pal_game_clock(rt)) {
         std::cerr << "[game-clock] PAL counter layout not recognized, keeping original counters\n";
     } else if (frame_time_diag_enabled()) {
-        std::cerr << "[game-clock] PAL DX12 realtime, game/script/HUD clocks synchronized\n";
+        std::cerr << "[game-clock] PAL realtime, game/script/HUD clocks synchronized\n";
     }
-#else
-    (void)rt;
-#endif
 }
 
 std::uint32_t virtual_display_refresh_hz() noexcept {

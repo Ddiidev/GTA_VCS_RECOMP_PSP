@@ -34,7 +34,8 @@ public:
                                 const VulkanDlssImage &depth, const VulkanDlssImage &motion,
                                 const VulkanDlssImage &bias, const VulkanDlssImage &output,
                                 float jitter_x, float jitter_y, bool reset, int preset);
-    void shutdown();
+    void release_feature();
+    void shutdown(bool process_exiting = false);
     [[nodiscard]] bool available() const noexcept { return available_; }
 
 private:

@@ -36,7 +36,7 @@ option(PSPRECOMP_PROFILE_GUIDED_AOT
     "Optimize the measured VCS hot AOT units above the base generated level" ON)
 set(VCS_HOT_OPT_DEFAULT "1")
 set(VCS_DX12_CITY_AOT OFF)
-if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND NOT VCS_WINDOWS_VULKAN_GE
+if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
         AND CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT PSPRECOMP_ENABLE_SANITIZERS)
     set(VCS_DX12_CITY_AOT ON)
     set(VCS_HOT_OPT_DEFAULT "3")
@@ -161,6 +161,12 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         COMPILE_OPTIONS "-O${PSPRECOMP_HOST_OPT_LEVEL}")
 endif()
 
+if(NOT WIN32)
+    find_package(PNG REQUIRED)
+    set_property(SOURCE "${VCS_PROFILE_DIR}/graphics/texture_replacements.cpp" APPEND PROPERTY INCLUDE_DIRECTORIES ${PNG_INCLUDE_DIRS})
+    set_property(SOURCE "${VCS_PROFILE_DIR}/graphics/texture_replacements.cpp" APPEND PROPERTY COMPILE_DEFINITIONS PSPRECOMP_PNG_TEXTURES=1)
+endif()
+
 set(VCS_GPU_BACKEND_SOURCE graphics/ge_gpu_backend_dx12.cpp graphics/dx12_fsr.cpp)
 if(NOT WIN32 OR VCS_WINDOWS_VULKAN_GE)
     include("${VCS_PROFILE_DIR}/cmake/VulkanBackend.cmake")
@@ -195,7 +201,11 @@ else()
     set_property(SOURCE graphics/ge_gpu_backend_dx12.cpp APPEND PROPERTY
         INCLUDE_DIRECTORIES "${CMAKE_CURRENT_BINARY_DIR}")
 endif()
-set(VCS_HDR_POST_SOURCE graphics/vcs_hdr_post_dx12_stub.cpp)
+if(TARGET vcs_vulkan)
+    set(VCS_HDR_POST_SOURCE)
+else()
+    set(VCS_HDR_POST_SOURCE graphics/vcs_hdr_post_dx12_stub.cpp)
+endif()
 if(WIN32)
     set(VCS_WINDOW_SOURCE host/display_window.cpp host/windows_pause_menu.cpp)
     set(VCS_DEFAULT_CONFIG config/VCSNative.ini)
@@ -203,9 +213,6 @@ if(WIN32)
 else()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(VCS_SDL REQUIRED IMPORTED_TARGET sdl2)
-    find_package(PNG REQUIRED)
-    set_property(SOURCE graphics/texture_replacements.cpp APPEND PROPERTY INCLUDE_DIRECTORIES ${PNG_INCLUDE_DIRS})
-    set_property(SOURCE graphics/texture_replacements.cpp APPEND PROPERTY COMPILE_DEFINITIONS PSPRECOMP_PNG_TEXTURES=1)
     add_library(vcs_graphics_ui STATIC
         graphics/graphics_settings_sdl.cpp
         third_party/imgui/imgui.cpp third_party/imgui/imgui_draw.cpp
@@ -441,9 +448,9 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     # catches a hook registered at a local goto label and tests actual culling.
     if(VCS_TEST_GAME STREQUAL "ULES00502 1.02")
         set(VCS_DISTANCE_TEST_SOURCE tests/draw_distance_pal_tests.cpp)
-        set(VCS_DISTANCE_AOT_SOURCES game/generated/generated_unit_0136.cpp)
+        set(VCS_DISTANCE_AOT_SOURCES game/generated/generated_unit_0136.cpp
+            game/generated/generated_unit_0080.cpp)
         if(WIN32 AND NOT VCS_WINDOWS_VULKAN_GE)
-            list(APPEND VCS_DISTANCE_AOT_SOURCES game/generated/generated_unit_0080.cpp)
             set_property(SOURCE tests/draw_distance_pal_tests.cpp APPEND PROPERTY COMPILE_DEFINITIONS VCS_GE_DX12=1)
         endif()
     else()

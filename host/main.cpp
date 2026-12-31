@@ -273,9 +273,14 @@ int main(int argc, char **argv) {
             std::cout << configuration.rendering.anisotropic_filtering
                       << "x requested, mipmapped world textures only\n";
         if (gpu_start.active == vcs::GeGpuBackendKind::Vulkan) {
-            std::cout << "Vulkan presentation:  GPU scene rendering, final RGBA frame copied to SDL\n";
+            std::cout << "Vulkan presentation:  "
+                      << (vcs::ge_gpu_backend_presents_directly() ? "direct swapchain"
+                                                                 : "GPU scene rendering, final RGBA frame copied to host")
+                      << '\n';
             if (configuration.volumetric_clouds.enabled)
-                std::cout << "Volumetric clouds:    requested but not implemented on Vulkan GE\n";
+                std::cout << "Volumetric clouds:    "
+                          << (gpu_start.volumetric_clouds_active ? "CloudWorks temporal active" : "disabled")
+                          << '\n';
         }
         // Reported so "did the widescreen option actually take effect" is a
         // fact on screen rather than something to infer from the picture.

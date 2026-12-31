@@ -54,10 +54,14 @@ bool apply_live_graphics_settings(psprecomp::Runtime &rt, const GraphicsSettings
         runtime_log_line("[graphics-apply] success; frame generation updated without restarting the renderer");
         return true;
     }
-    if (same_resources && previous.rendering.backend == RenderingBackend::DirectX12 &&
-        next.rendering.backend == RenderingBackend::DirectX12 &&
-        previous.rendering.dx12_ge_color == next.rendering.dx12_ge_color &&
-        previous.rendering.dx12_window_copy == next.rendering.dx12_window_copy) {
+    const bool backend_reconfigurable =
+        (previous.rendering.backend == RenderingBackend::DirectX12 &&
+         next.rendering.backend == RenderingBackend::DirectX12 &&
+         previous.rendering.dx12_ge_color == next.rendering.dx12_ge_color &&
+         previous.rendering.dx12_window_copy == next.rendering.dx12_window_copy) ||
+        (previous.rendering.backend == RenderingBackend::Vulkan &&
+         next.rendering.backend == RenderingBackend::Vulkan);
+    if (same_resources && backend_reconfigurable) {
         publish_graphics_configuration(next);
         std::string reconfig_error;
         if (ge_gpu_backend_reconfigure(reconfig_error)) {

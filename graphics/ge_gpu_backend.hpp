@@ -430,6 +430,15 @@ struct GeGpuBackendReport {
     std::uint32_t dx12_depth_bits{32u};
     std::uint64_t dx12_resolves{};
     std::uint64_t dx12_device_recoveries{};
+    std::uint32_t vulkan_msaa_samples{1u};
+    std::uint32_t vulkan_depth_bits{32u};
+    std::uint64_t vulkan_resolves{};
+    std::uint64_t vulkan_device_recoveries{};
+    std::uint64_t vulkan_reserved_texture_images{};
+    std::uint64_t vulkan_reserved_texture_hits{};
+    std::uint64_t vulkan_reserved_texture_misses{};
+    std::uint64_t vulkan_live_reconfigures{};
+    bool volumetric_clouds_active{};
     std::uint32_t presented_framebuffer_target{};
     // True once the rendered image goes straight to a native GPU swapchain instead
     // of being copied back to system memory and blitted with GDI.
@@ -466,6 +475,8 @@ struct VulkanBackendConfiguration {
     std::uint32_t texture_cache_entries{4096};
     std::uint32_t texture_cache_mb{256};
     std::uint32_t anisotropic_filtering{1};
+    std::uint32_t msaa{1};
+    std::uint32_t depth_precision{24};
     bool async_readback{false};
     bool fxaa{false};
     DlssQuality dlss{};

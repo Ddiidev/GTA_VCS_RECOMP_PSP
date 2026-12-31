@@ -362,15 +362,13 @@ TextureReplacement find_texture_replacement(const psprecomp::GuestMemory &memory
     auto &p=pack();
     if (!p.initialized) {
         initialize();
-#if defined(_WIN32)
         // Vulkan also needs the decoder on first use after HD is enabled
-        // from the menu. DX12 starts its worker during backend startup.
+        // from the menu. Startup preload runs when the backend initializes.
         if (p.enabled && vcs_configuration().rendering.backend == RenderingBackend::Vulkan) {
             const char *setting = std::getenv("PSPRECOMP_VULKAN_ASYNC_HD");
             if (!setting || std::strcmp(setting, "0") != 0)
                 configure_texture_replacement_async(true);
         }
-#endif
     }
     if (!p.enabled || d.texture_format > 10 || !d.texture_buffer_width ||
         !d.texture_width || !d.texture_height) return {};

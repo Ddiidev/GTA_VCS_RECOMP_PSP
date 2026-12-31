@@ -8,5 +8,6 @@ namespace vcs {
 // post chain can be added after the core renderer is physically validated.
 void hdr_post_configure(const std::filesystem::path &) noexcept {}
 bool hdr_post_enabled() noexcept { return false; }
+HdrPostConfiguration hdr_post_configuration() noexcept { return {}; }
 
 } // namespace vcs

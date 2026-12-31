@@ -1098,10 +1098,12 @@ bool display_window_enabled() {
 
 bool display_window_graphics_panel(const ApplyPauseSettings &apply, GuestPauseView guest) {
     const auto backend = vcs_configuration().rendering.backend;
-    const bool native_dx12 = backend == RenderingBackend::DirectX12 &&
-        vcs_configuration().rendering.dx12_ge_color && ge_gpu_backend_active();
-    if (!display_window_enabled() || (backend != RenderingBackend::Vulkan && !native_dx12)) return false;
     auto &state = window_state();
+    const bool native_dx12 = ge_gpu_backend_active() &&
+        ((backend == RenderingBackend::DirectX12 && vcs_configuration().rendering.dx12_ge_color) ||
+         (backend == RenderingBackend::Vulkan &&
+          (ge_gpu_backend_presents_directly() || state.dx12_pause_visible.load())));
+    if (!display_window_enabled() || (backend != RenderingBackend::Vulkan && !native_dx12)) return false;
     const HWND window = state.window.load();
     if (!window) return false;
     state.pause_enabled.store(true);
@@ -1384,8 +1386,11 @@ std::optional<std::size_t> display_window_choose_save_slot(
     auto &state = window_state();
     const HWND window = state.window.load();
     if (!window || state.close_requested.load()) return std::nullopt;
-    const bool native_dx12 = vcs_configuration().rendering.backend == RenderingBackend::DirectX12 &&
-        vcs_configuration().rendering.dx12_ge_color && ge_gpu_backend_active();
+    const auto backend = vcs_configuration().rendering.backend;
+    const bool native_dx12 = ge_gpu_backend_active() &&
+        ((backend == RenderingBackend::DirectX12 && vcs_configuration().rendering.dx12_ge_color) ||
+         (backend == RenderingBackend::Vulkan &&
+          (ge_gpu_backend_presents_directly() || state.dx12_pause_visible.load())));
     if (native_dx12) set_dx12_pause_visible(state, window, true);
     runtime_log_line(saving ? "[savedata-pc] save slot picker opened" : "[savedata-pc] load slot picker opened");
     audio_output_pause(true);
@@ -1418,16 +1423,18 @@ std::optional<std::size_t> display_window_choose_save_slot(
 void display_window_start() {
     if (!display_window_enabled()) return;
     ensure_window_started();
-    if (vcs_configuration().rendering.backend != RenderingBackend::DirectX12) return;
+    if (vcs_configuration().rendering.backend != RenderingBackend::DirectX12 &&
+        vcs_configuration().rendering.backend != RenderingBackend::Vulkan) return;
 
     WindowState &state = window_state();
     HWND window = state.window.load(std::memory_order_acquire);
     if (ge_gpu_backend_active()) {
-        // Native GE owns the D3D12 queue/swapchain. Avoid creating a second
+        // Native GE owns the swapchain. Avoid creating a second
         // presenter/device for the same HWND.
         ge_gpu_backend_set_native_window(window);
         return;
     }
+    if (vcs_configuration().rendering.backend != RenderingBackend::DirectX12) return;
 
     // Native GE may have been intentionally disabled or may have failed its
     // feature probe. In non-strict play mode the stable software GE can still
@@ -1876,7 +1883,8 @@ Win32DisplayLifetime::~Win32DisplayLifetime() {
     auto &state = window_state();
     if (!state.thread.joinable()) return;
     // A startup error or exception bypassed the normal shutdown sequence.
-    if (vcs_configuration().rendering.backend == RenderingBackend::DirectX12 &&
+    if ((vcs_configuration().rendering.backend == RenderingBackend::DirectX12 ||
+         vcs_configuration().rendering.backend == RenderingBackend::Vulkan) &&
         ge_gpu_backend_active()) shutdown_ge_gpu_backend_for_exit();
     stop_window_thread(state);
 }

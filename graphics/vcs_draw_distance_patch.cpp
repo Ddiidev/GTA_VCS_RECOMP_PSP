@@ -304,7 +304,6 @@ void install_draw_distance_patch(psprecomp::Runtime &runtime,
         runtime.register_function(kEuFarClipSetter, &far_clip_setter_patch<7828u>, "vcs_eu_far_clip");
         runtime.register_function(kEuCameraLodGetter, &camera_lod_getter_patch<kEuCameraLodContinue>,
                                   "vcs_eu_camera_lod");
-#if defined(VCS_GE_DX12)
         // Override the entry as well as its continuation. The AOT caller
         // can otherwise jump straight back to the local continuation label.
         if (runtime.has_function(kEuVisibilitySetup) && runtime.has_function(kEuVisibilityContinue) &&
@@ -319,7 +318,6 @@ void install_draw_distance_patch(psprecomp::Runtime &runtime,
                                       "vcs_eu_visibility_thresholds");
             std::cerr << "[draw-distance] ULES-00502 vehicle LOD thresholds installed\n";
         }
-#endif
         std::cerr << "[draw-distance] ULES-00502 far-clip and camera LOD hooks installed\n";
         return;
     }

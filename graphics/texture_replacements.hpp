@@ -25,6 +25,7 @@ TextureReplacement find_texture_replacement(const psprecomp::GuestMemory &memory
     const std::array<std::uint32_t, 256> &commands, const GeGpuDrawDescriptor &draw);
 TextureReplacement find_texture_replacement(std::uint64_t id);
 bool dx12_upload_replacement(const GeGpuDrawDescriptor &draw, const TextureReplacement &image) noexcept;
+bool vulkan_upload_replacement(const GeGpuDrawDescriptor &draw, const TextureReplacement &image) noexcept;
 void reset_texture_replacements();
 // Backends with deferred HD uploads can display the original PSP texture
 // until the worker has decoded the replacement and its mip chain.

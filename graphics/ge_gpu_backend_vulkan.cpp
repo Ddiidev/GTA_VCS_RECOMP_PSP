@@ -2,20 +2,34 @@
 // The shaders and GE state translation follow this project's DX12 backend.
 // GPU render targets persist across frames, including framebuffer feedback.
 // The final RGBA frame is read back once for the existing SDL presentation host.
-#include "ge_gpu_backend.hpp"
-#include "ge_temporal_math.hpp"
-#include "vcs_config.hpp"
-#include "vulkan_dlss.hpp"
-#include "vulkan_fsr.hpp"
-#include <vulkan/vulkan.h>
-
 #ifdef _WIN32
+#ifndef VK_USE_PLATFORM_WIN32_KHR
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
+#include <vulkan/vulkan.h>
+#include <vulkan/vulkan_win32.h>
+#else
+#include <vulkan/vulkan.h>
 #endif
+
+#include "ge_gpu_backend.hpp"
+#include "ge_cloud_camera_math.hpp"
+#include "ge_temporal_math.hpp"
+#include "ge_texture_reserve.hpp"
+#include "texture_replacements.hpp"
+#include "vcs_config.hpp"
+#include "vcs_hdr_post.hpp"
+#include "vulkan_dlss.hpp"
+#include "vulkan_fsr.hpp"
 
 // glslang's generated headers use uint32_t without including its definition.
 #include <stdint.h>
@@ -23,6 +37,11 @@
 #include "ge_vert_spv.hpp"
 #include "ge_packed_vert_spv.hpp"
 #include "ge_model_vert_spv.hpp"
+#include "ge_clouds_vert_spv.hpp"
+#include "ge_clouds_march_spv.hpp"
+#include "ge_clouds_resolve_spv.hpp"
+#include "ge_clouds_composite_spv.hpp"
+#include "ge_gpu_hdr_shaders.inc"
 
 #include <algorithm>
 #include <array>
@@ -60,7 +79,13 @@ constexpr std::size_t kHdBytesPerFrame = 8u * 1024u * 1024u;
 constexpr unsigned kHdImagesPerFrame = 6;
 constexpr auto kHdPromotionWindow = std::chrono::milliseconds(2);
 constexpr std::uint32_t address_mask = 0x001FFFF0u;
+struct DeviceLostError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 void check(VkResult r, const char *operation) {
+    if (r == VK_ERROR_DEVICE_LOST)
+        throw DeviceLostError(std::string(operation) + " failed: VK_ERROR_DEVICE_LOST");
     if (r != VK_SUCCESS)
         throw std::runtime_error(std::string(operation) + " failed: " + std::to_string(r));
 }
@@ -113,7 +138,8 @@ std::uint64_t image_key(GeGpuDrawDescriptor d) {
     return texture_key(d);
 }
 constexpr VkDeviceSize kTextureMemoryPageBytes = 4u * 1024u * 1024u;
-constexpr std::size_t kMaxTextureMemoryPages = 32u;
+constexpr std::size_t kMaxTextureMemoryPages = 192u;
+constexpr std::size_t kFramesInFlight = 2u;
 constexpr unsigned kMaxTextureMipLevels = 15u;
 
 struct TextureMemoryPage {
@@ -185,13 +211,15 @@ struct Image {
 struct Target {
     VkDevice device{};
     VkFramebuffer framebuffer{};
-    std::shared_ptr<Image> color, depth, snapshot;
+    std::shared_ptr<Image> color, depth, snapshot, msaa_color, msaa_depth;
     std::uint32_t logical_width{480}, logical_height{272};
     std::uint32_t address{};
     std::uint64_t epoch{};
     std::uint64_t used_epoch{};
     bool rendered{};
     bool enhanced{};
+    bool msaa_dirty{};
+    bool needs_color_clear{};
     ~Target() {
         if (framebuffer)
             vkDestroyFramebuffer(device, framebuffer, nullptr);
@@ -200,6 +228,8 @@ struct Target {
 struct Texture {
     std::shared_ptr<Image> image;
     std::vector<std::byte> pending;
+    std::span<const std::byte> pending_view;
+    std::shared_ptr<const void> pending_owner;
     std::uint32_t width{}, height{}, levels{1};
     std::uint64_t signature{}, checked_epoch{}, used_epoch{};
     std::uint64_t share_key{};
@@ -255,15 +285,84 @@ struct TemporalUpscaler {
     VkPipeline pipeline{};
     VkSampler sampler{};
     VkDescriptorSet descriptor{};
-    std::shared_ptr<Image> motion, bias;
+    std::shared_ptr<Image> motion, bias, crop_color, crop_depth, upscale_color;
     std::unique_ptr<Target> scene;
     std::unordered_map<std::uint32_t, std::unique_ptr<Target>> compositions;
     TemporalHistory history;
     std::uint64_t frames{};
     std::uint64_t presented{};
     int preset{};
+    std::uint32_t world_canvas_width{480u}, world_canvas_height{272u};
+    std::uint32_t composed_canvas_width{480u}, composed_canvas_height{272u};
     bool requested{}, fsr_requested{}, active{};
 };
+struct alignas(16) CloudUniformData {
+    std::array<float, 4> ray_right_time{};
+    std::array<float, 4> ray_up_seed{};
+    std::array<float, 4> ray_forward_opacity{};
+    std::array<float, 4> camera_settings{};
+    std::array<float, 4> coverage_speed{};
+    std::array<float, 4> sun_direction_day{};
+    std::array<float, 4> sun_color_atmosphere{};
+    std::array<float, 4> cloud_color_mist{};
+    std::array<float, 4> fog_color_start{};
+    std::array<float, 4> brightness_padding{};
+    std::array<float, 4> prev_right_history{};
+    std::array<float, 4> prev_up_blend{};
+    std::array<float, 4> prev_forward_spatial{};
+    std::array<float, 4> texel_subpixel{};
+    std::array<float, 4> control{};
+};
+static_assert(sizeof(CloudUniformData) == 240);
+
+struct CloudCameraCandidate {
+    std::array<float, 12> view{};
+    std::array<float, 16> projection{};
+    std::array<float, 6> viewport{};
+    std::array<float, 3> camera_position{};
+    std::array<float, 2> depth_viewport{};
+    std::uint32_t target{};
+    std::uint64_t weight{};
+    std::uint64_t occluding_weight{};
+};
+
+struct CloudState {
+    VkDescriptorSetLayout layout{};
+    VkPipelineLayout pipeline_layout{};
+    VkRenderPass offscreen_pass{};
+    VkPipeline march_pipeline{}, resolve_pipeline{}, composite_pipeline{}, single_composite_pipeline{};
+    VkShaderModule vert_shader{}, march_shader{}, resolve_shader{}, composite_shader{};
+    VkSampler sampler{};
+    VkFormat format{VK_FORMAT_R16G16B16A16_SFLOAT};
+    std::array<std::shared_ptr<Image>, 2> history;
+    std::shared_ptr<Image> march;
+    std::array<VkFramebuffer, 2> history_fb{};
+    VkFramebuffer march_fb{};
+    std::array<std::array<VkDescriptorSet, 3>, kFramesInFlight> sets{};
+    std::array<Buffer, kFramesInFlight> ubos{};
+    std::uint32_t cloud_width{}, cloud_height{};
+    std::uint32_t history_index{}, temporal_frame{};
+    std::array<float, 3> previous_camera{};
+    std::array<float, 9> previous_ray_basis{};
+    bool history_valid{}, available{};
+};
+
+struct HdrPostState {
+    VkDescriptorSetLayout layout1{}, layout2{}, layout6{};
+    VkPipelineLayout pl_extract{}, pl_blur{}, pl_combine{}, pl_composite{};
+    VkPipeline extract_pipe{}, blur_pipe{}, combine_pipe{}, composite_pipe{};
+    VkRenderPass hdr_pass{}, output_pass{};
+    VkShaderModule vert_shader{}, extract_shader{}, blur_shader{}, combine_shader{}, composite_shader{};
+    VkSampler sampler{};
+    std::array<std::array<VkDescriptorSet, 9>, kFramesInFlight> sets{};
+    std::shared_ptr<Image> extract, combine, output;
+    std::array<std::shared_ptr<Image>, 3> blur_h{}, blur_v{};
+    VkFramebuffer extract_fb{}, combine_fb{}, output_fb{};
+    std::array<VkFramebuffer, 3> blur_h_fb{}, blur_v_fb{};
+    std::uint32_t width{}, height{};
+    bool initialized{};
+};
+
 struct FrameGeneration {
     VkDescriptorSetLayout layout{};
     VkPipelineLayout pipeline_layout{};
@@ -297,26 +396,65 @@ struct CommandState {
     bool have_viewport{}, have_scissor{}, have_blend{}, have_vertex{}, have_uniform{};
 };
 
+struct FrameSlot {
+    VkCommandPool commands{};
+    VkCommandBuffer command{};
+    VkFence fence{};
+    VkSemaphore image_available{};
+    Buffer arena, raw_buffer;
+    VkDescriptorSet uniform_set{}, model_set{};
+    std::vector<std::shared_ptr<Image>> inflight_images;
+    VkDeviceSize cursor{};
+    bool submitted{}, pending_frame{};
+    std::uint64_t vblank{};
+    std::uint32_t display{};
+    std::size_t readback_slot{};
+    std::optional<std::uint64_t> execution_vblank;
+};
+
 struct State {
     VkInstance instance{};
     VkPhysicalDevice physical{};
     VkDevice device{};
     VkQueue queue{};
     VkPhysicalDeviceMemoryProperties memory_properties{};
+    VkPhysicalDeviceLimits device_limits{};
+    VkFormatProperties color_support{};
+    std::string base_device_name;
+    VulkanBackendConfiguration last_configuration{};
+    bool sampler_anisotropy_available{}, ngx_device_ready{}, fsr_device_ready{};
+    bool simulation_device_lost_triggered{};
+    void *native_window{};
+    bool surface_extension_enabled{}, swapchain_extension_enabled{}, window_copy_mode{};
+    bool swapchain_needs_recreate{};
+    VkSurfaceKHR surface{};
+    VkSwapchainKHR swapchain{};
+    std::vector<VkImage> swapchain_images;
+    std::vector<VkImageLayout> swapchain_layouts;
+    std::vector<VkSemaphore> present_finished;
+    VkExtent2D swapchain_extent{};
+    VkFormat swapchain_format{};
+    std::uint64_t direct_presents{};
 #ifdef _WIN32
     Microsoft::WRL::ComPtr<IDXGIAdapter3> memory_adapter;
     UINT memory_node_index{};
     bool memory_diagnostic{};
 #endif
-    VkCommandPool commands{};
-    VkCommandBuffer command{};
-    VkFence fence{};
+    std::array<FrameSlot, kFramesInFlight> frames{};
+    std::size_t frame_index{};
     VkQueryPool execution_queries{};
     bool timing_diagnostic{};
     std::uint64_t execution_timestamp_mask{};
     double execution_tick_ns{};
     std::optional<std::uint64_t> execution_vblank;
     VkRenderPass render_pass{};
+    VkRenderPass single_render_pass{};
+    VkFormat depth_format{kDepth};
+    std::uint32_t depth_bits{32u};
+    std::uint32_t requested_depth_bits{24u};
+    VkSampleCountFlagBits sample_count{VK_SAMPLE_COUNT_1_BIT};
+    std::uint32_t msaa_samples{1u};
+    std::uint32_t requested_msaa{1u};
     VkDescriptorPool descriptors{};
     VkDescriptorSetLayout texture_layout{}, uniform_layout{}, model_layout{};
     VkPipelineLayout pipeline_layout{};
@@ -326,12 +464,9 @@ struct State {
     VkSampler post_sampler{};
     std::array<VkDescriptorSet, 3> post_sets{};
     std::shared_ptr<Image> post_aa, post_upscaled, post_sharpened;
-    VkDescriptorSet uniform_set{}, model_set{};
     VkShaderModule vertex_shader{}, packed_vertex_shader{}, model_vertex_shader{}, fragment_shader{};
-    VkDeviceSize uniform_alignment{256}, cursor{};
-    Buffer arena, raw_buffer;
+    VkDeviceSize uniform_alignment{256};
     std::array<Buffer, 2> readback;
-    std::size_t write_readback_slot{};
     std::optional<std::size_t> published_readback_slot;
     VkDeviceSize max_raw_bytes{};
     bool raw_enabled{true};
@@ -350,8 +485,10 @@ struct State {
     bool defer_texture_release{};
     std::array<std::shared_ptr<Image>, 512> retired_textures;
     std::size_t retired_texture_head{};
-    std::array<std::shared_ptr<TextureMemoryPage>, kMaxTextureMemoryPages> texture_memory_pages;
+    std::vector<std::shared_ptr<TextureMemoryPage>> texture_memory_pages;
     std::size_t texture_memory_page_count{};
+    std::array<std::vector<std::shared_ptr<Image>>, kGeReserveShapes.size()> reserved_textures;
+    bool warm_reserve_done{};
     std::uint64_t pooled_texture_images{}, texture_memory_page_resets{};
     std::uint64_t texture_pool_ineligible{}, texture_pool_full{}, texture_pool_failed{};
     VkDeviceSize texture_pool_bound_bytes{};
@@ -372,8 +509,10 @@ struct State {
     std::vector<Batch> batches;
     TemporalCapture temporal;
     TemporalUpscaler dlss;
+    CloudState clouds;
+    std::vector<CloudCameraCandidate> cloud_cameras;
+    HdrPostState hdr;
     FrameGeneration generation;
-    std::vector<std::shared_ptr<Image>> inflight_images;
     std::vector<std::byte> rgba, last_texture;
     std::uint32_t width{480}, height{272}, display{}, owned{}, queue_family{};
     std::uint32_t output_width{480}, output_height{272};
@@ -385,9 +524,7 @@ struct State {
     float anisotropy{1.0f};
     std::chrono::steady_clock::time_point perf_started{};
     double assemble_ms{}, wait_ms{}, readback_ms{};
-    bool async_readback{}, pending_submission{}, pending_frame{};
-    std::uint64_t pending_vblank{};
-    std::uint32_t pending_display{};
+    bool async_readback{};
     bool enabled{}, in_pass{}, recording{}, validation{}, packed_supported{};
     bool performance_tuning{};
     Target *current{};
@@ -397,6 +534,12 @@ State &state() {
     static State s;
     return s;
 }
+void *&registered_native_window() noexcept {
+    static void *window = nullptr;
+    return window;
+}
+FrameSlot &active_frame(State &s = state()) noexcept { return s.frames[s.frame_index]; }
+VkCommandBuffer active_cmd(State &s = state()) noexcept { return s.frames[s.frame_index].command; }
 
 // A descriptor visits validation, decode availability and drawing in turn.
 // Reuse the map lookup, never the content validation result. unordered_map
@@ -534,8 +677,9 @@ bool bind_pooled_texture(State &s, Image &image, const VkMemoryRequirements &req
     }
 
     const auto reserved = s.texture_memory_page_count * kTextureMemoryPageBytes;
+    const auto pool_budget = (s.texture_cache_bytes * 3u) / 4u;
     if (s.texture_memory_page_count >= s.texture_memory_pages.size() ||
-        reserved + kTextureMemoryPageBytes > s.texture_cache_bytes / 4u) {
+        reserved + kTextureMemoryPageBytes > pool_budget) {
         ++s.texture_pool_full;
         return false;
     }
@@ -596,7 +740,8 @@ void drain_retired_textures(State &s, std::size_t minimum, bool enforce_cache_bu
 std::shared_ptr<Image> create_image(std::uint32_t w, std::uint32_t h, std::uint32_t levels = 1,
                                     bool depth = false, bool render = false, bool storage = false,
                                     VkFormat format = VK_FORMAT_UNDEFINED, bool cached_texture = false,
-                                    std::vector<std::shared_ptr<Image>> *recyclable = nullptr) {
+                                    std::vector<std::shared_ptr<Image>> *recyclable = nullptr,
+                                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
     auto &s = state();
     auto i = std::make_shared<Image>();
     i->device = s.device;
@@ -607,23 +752,35 @@ std::shared_ptr<Image> create_image(std::uint32_t w, std::uint32_t h, std::uint3
     i->depth = depth;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
-    i->format = ci.format = format == VK_FORMAT_UNDEFINED ? (depth ? kDepth : kColor) : format;
+    i->format = ci.format = format == VK_FORMAT_UNDEFINED ? (depth ? s.depth_format : kColor) : format;
     ci.extent = {w, h, 1};
     ci.mipLevels = levels;
     ci.arrayLayers = 1;
-    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.samples = samples;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    const bool multisampled = samples != VK_SAMPLE_COUNT_1_BIT;
     ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    ci.usage |= depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (depth && s.dlss.active) ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    ci.usage |= depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                      : (multisampled ? 0u : VK_IMAGE_USAGE_SAMPLED_BIT);
+    if (depth && !multisampled && s.dlss.active) ci.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     if (render && !depth)
         ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if (storage) ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (storage && !multisampled) ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     const auto release_spares = [recyclable](VkResult result) {
-        if (!recyclable || recyclable->empty() ||
-            (!memory_exhausted(result) && result != VK_ERROR_TOO_MANY_OBJECTS)) return false;
-        recyclable->clear();
-        return true;
+        if (!memory_exhausted(result) && result != VK_ERROR_TOO_MANY_OBJECTS) return false;
+        bool released = false;
+        if (recyclable && !recyclable->empty()) {
+            recyclable->clear();
+            released = true;
+        }
+        auto &s = state();
+        for (auto &bucket : s.reserved_textures) {
+            if (!bucket.empty()) {
+                bucket.clear();
+                released = true;
+            }
+        }
+        return released;
     };
     const auto create_handle = [&](const char *operation) {
         auto result = vkCreateImage(s.device, &ci, nullptr, &i->image);
@@ -685,11 +842,12 @@ std::shared_ptr<Image> create_image(std::uint32_t w, std::uint32_t h, std::uint3
 void end_pass() {
     auto &s = state();
     if (s.in_pass) {
-        vkCmdEndRenderPass(s.command);
+        vkCmdEndRenderPass(active_cmd(s));
         s.in_pass = false;
         s.current = nullptr;
     }
 }
+void resolve_target(Target &t);
 
 void create_postprocess() {
     auto &s = state();
@@ -756,7 +914,7 @@ void transition(Image &i, VkImageLayout layout) {
     b.image = i.image;
     b.subresourceRange = {i.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, 0,
                           i.levels, 0, 1};
-    vkCmdPipelineBarrier(state().command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+    vkCmdPipelineBarrier(active_cmd(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                          VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
     i.layout = layout;
 }
@@ -812,17 +970,21 @@ void blit_target_image(Image &source, Image &out) {
     area.srcSubresource = area.dstSubresource = {aspect, 0, 0, 1};
     area.srcOffsets[1] = {static_cast<std::int32_t>(source.width), static_cast<std::int32_t>(source.height), 1};
     area.dstOffsets[1] = {static_cast<std::int32_t>(out.width), static_cast<std::int32_t>(out.height), 1};
-    vkCmdBlitImage(state().command, source.image, source.layout, out.image, out.layout, 1, &area,
+    vkCmdBlitImage(active_cmd(), source.image, source.layout, out.image, out.layout, 1, &area,
                    source.depth ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
 }
 
-void copy_temporal_image(Image &source, Image &out) {
+void copy_subrect_image(Image &source, Image &out, std::uint32_t width, std::uint32_t height) {
     transition(source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     transition(out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     const VkImageAspectFlags aspect = source.depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     const VkImageSubresourceLayers layer{aspect, 0, 0, 1};
-    const VkImageCopy copy{layer, {}, layer, {}, {source.width, source.height, 1}};
-    vkCmdCopyImage(state().command, source.image, source.layout, out.image, out.layout, 1, &copy);
+    const VkImageCopy copy{layer, {}, layer, {}, {width, height, 1}};
+    vkCmdCopyImage(active_cmd(), source.image, source.layout, out.image, out.layout, 1, &copy);
+}
+
+void copy_temporal_image(Image &source, Image &out) {
+    copy_subrect_image(source, out, source.width, source.height);
 }
 
 void destroy_frame_generation(State &s) {
@@ -897,14 +1059,15 @@ void record_frame_readback(State &s, Image &image, const Buffer &readback) {
     VkBufferImageCopy copy{};
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {image.width, image.height, 1};
-    vkCmdCopyImageToBuffer(s.command, image.image, image.layout, readback.buffer, 1, &copy);
+    const auto command = active_cmd(s);
+    vkCmdCopyImageToBuffer(command, image.image, image.layout, readback.buffer, 1, &copy);
     VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
     barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.buffer = readback.buffer;
     barrier.size = VK_WHOLE_SIZE;
-    vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 0, nullptr, 1, &barrier, 0, nullptr);
 }
 
@@ -932,16 +1095,17 @@ void generate_midpoint(State &s, Image &current, std::uint64_t vblank) {
                          &images[i], nullptr, nullptr};
         }
         vkUpdateDescriptorSets(s.device, writes.size(), writes.data(), 0, nullptr);
-        vkCmdBindDescriptorSets(s.command, VK_PIPELINE_BIND_POINT_COMPUTE, fg.pipeline_layout,
+        const auto command = active_cmd(s);
+        vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, fg.pipeline_layout,
                                 0, 1, &fg.descriptors, 0, nullptr);
-        vkCmdBindPipeline(s.command, VK_PIPELINE_BIND_POINT_COMPUTE, fg.estimate);
-        vkCmdDispatch(s.command, (fg.flow->width + 7) / 8, (fg.flow->height + 7) / 8, 1);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, fg.estimate);
+        vkCmdDispatch(command, (fg.flow->width + 7) / 8, (fg.flow->height + 7) / 8, 1);
         const VkMemoryBarrier flow_ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr,
                                          VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT};
-        vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &flow_ready, 0, nullptr, 0, nullptr);
-        vkCmdBindPipeline(s.command, VK_PIPELINE_BIND_POINT_COMPUTE, fg.interpolate);
-        vkCmdDispatch(s.command, (current.width + 7) / 8, (current.height + 7) / 8, 1);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, fg.interpolate);
+        vkCmdDispatch(command, (current.width + 7) / 8, (current.height + 7) / 8, 1);
         record_frame_readback(s, *fg.midpoint, fg.readback);
         fg.pending = true;
     }
@@ -978,6 +1142,7 @@ const Batch *temporal_scene_end(const State &s, std::uint32_t target) {
 void capture_temporal_scene(Target &target, const TemporalCamera &camera, std::uint64_t vblank) {
     auto &s = state();
     auto &capture = s.temporal;
+    resolve_target(target);
     end_pass();
     const auto width = target.color->width;
     const auto height = target.color->height;
@@ -993,7 +1158,8 @@ void capture_temporal_scene(Target &target, const TemporalCamera &camera, std::u
         transition(snapshot, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         const VkImageSubresourceLayers layer{aspect, 0, 0, 1};
         const VkImageCopy image_copy{layer, {}, layer, {}, {width, height, 1}};
-        vkCmdCopyImage(s.command, source.image, source.layout, snapshot.image, snapshot.layout,
+        const auto command = active_cmd(s);
+        vkCmdCopyImage(command, source.image, source.layout, snapshot.image, snapshot.layout,
                        1, &image_copy);
         transition(snapshot, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         VkBufferImageCopy probe_copy{};
@@ -1002,7 +1168,7 @@ void capture_temporal_scene(Target &target, const TemporalCamera &camera, std::u
         probe_copy.imageOffset = {static_cast<std::int32_t>(width / 2),
                                   static_cast<std::int32_t>(height / 2), 0};
         probe_copy.imageExtent = {1, 1, 1};
-        vkCmdCopyImageToBuffer(s.command, snapshot.image, snapshot.layout, capture.probe.buffer,
+        vkCmdCopyImageToBuffer(command, snapshot.image, snapshot.layout, capture.probe.buffer,
                                1, &probe_copy);
     };
     copy_attachment(*target.color, *capture.color, VK_IMAGE_ASPECT_COLOR_BIT, 0);
@@ -1013,7 +1179,7 @@ void capture_temporal_scene(Target &target, const TemporalCamera &camera, std::u
     barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     barrier.buffer = capture.probe.buffer;
     barrier.size = VK_WHOLE_SIZE;
-    vkCmdPipelineBarrier(s.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+    vkCmdPipelineBarrier(active_cmd(s), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 0, nullptr, 1, &barrier, 0, nullptr);
     capture.previous_camera = capture.current_camera;
     capture.current_camera = camera;
@@ -1061,66 +1227,67 @@ void postprocess(Image &input, Image &output, PostPass pass) {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1,
             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &destination}};
     vkUpdateDescriptorSets(s.device, 2, writes, 0, nullptr);
-    vkCmdBindPipeline(s.command, VK_PIPELINE_BIND_POINT_COMPUTE, s.post_pipeline);
-    vkCmdBindDescriptorSets(s.command, VK_PIPELINE_BIND_POINT_COMPUTE, s.post_pipeline_layout,
+    const auto command = active_cmd(s);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, s.post_pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, s.post_pipeline_layout,
                             0, 1, &set, 0, nullptr);
-    vkCmdPushConstants(s.command, s.post_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(index), &index);
-    vkCmdDispatch(s.command, (output.width + 7u) / 8u, (output.height + 7u) / 8u, 1);
+    vkCmdPushConstants(command, s.post_pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(index), &index);
+    vkCmdDispatch(command, (output.width + 7u) / 8u, (output.height + 7u) / 8u, 1);
 }
 VkDeviceSize allocate(VkDeviceSize bytes, VkDeviceSize alignment = 16) {
-    auto &s = state();
-    auto offset = (s.cursor + alignment - 1) / alignment * alignment;
-    if (offset + bytes > s.arena.size)
+    auto &slot = active_frame();
+    auto offset = (slot.cursor + alignment - 1) / alignment * alignment;
+    if (offset + bytes > slot.arena.size)
         throw std::runtime_error("Vulkan upload arena exhausted");
-    s.cursor = offset + bytes;
+    slot.cursor = offset + bytes;
     return offset;
 }
-void update_model_descriptors() {
+void update_model_descriptors(FrameSlot &slot) {
     auto &s=state();
     std::array<VkDescriptorBufferInfo,2> infos{{
-        {s.raw_buffer.buffer,0,s.raw_buffer.size},{s.arena.buffer,0,sizeof(GeGpuModelState)}}};
+        {slot.raw_buffer.buffer,0,slot.raw_buffer.size},{slot.arena.buffer,0,sizeof(GeGpuModelState)}}};
     std::array<VkWriteDescriptorSet,2> writes{};
     for(unsigned i=0;i<2;++i) {
         writes[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet=s.model_set;writes[i].dstBinding=i;writes[i].descriptorCount=1;
+        writes[i].dstSet=slot.model_set;writes[i].dstBinding=i;writes[i].descriptorCount=1;
         writes[i].descriptorType=i==0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
         writes[i].pBufferInfo=&infos[i];
     }
     vkUpdateDescriptorSets(s.device,writes.size(),writes.data(),0,nullptr);
 }
-void reserve_raw_buffer() {
+void reserve_raw_buffer(FrameSlot &slot) {
     auto &s=state();
-    if(s.raw_vertices.size()>s.raw_buffer.size) {
-        VkDeviceSize capacity=s.raw_buffer.size;
+    if(s.raw_vertices.size()>slot.raw_buffer.size) {
+        VkDeviceSize capacity=slot.raw_buffer.size;
         while(capacity<s.raw_vertices.size()) capacity*=2;
         capacity=std::min(capacity,s.max_raw_bytes);
         if(capacity<s.raw_vertices.size()) throw std::runtime_error("GE raw vertex storage limit");
-        destroy_buffer(s.raw_buffer);
-        create_buffer(s.raw_buffer,capacity,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        update_model_descriptors();
+        destroy_buffer(slot.raw_buffer);
+        create_buffer(slot.raw_buffer,capacity,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        update_model_descriptors(slot);
     }
-    if(!s.raw_vertices.empty()) std::memcpy(s.raw_buffer.mapped,s.raw_vertices.data(),s.raw_vertices.size());
+    if(!s.raw_vertices.empty()) std::memcpy(slot.raw_buffer.mapped,s.raw_vertices.data(),s.raw_vertices.size());
 }
-void reserve_arena(VkDeviceSize bytes) {
+void reserve_arena(FrameSlot &slot, VkDeviceSize bytes) {
     auto &s = state();
-    if (bytes <= s.arena.size) return;
-    // Called only after the previous fence and before recording. Keep dynamic
+    if (bytes <= slot.arena.size) return;
+    // Called only after the slot's fence and before recording. Keep dynamic
     // uniform offsets representable; never resize a buffer referenced by a GPU submission.
     if (bytes > std::numeric_limits<std::uint32_t>::max() / 2u)
         throw std::runtime_error("Vulkan frame exceeds the addressable upload buffer size");
-    VkDeviceSize capacity = s.arena.size;
+    VkDeviceSize capacity = slot.arena.size;
     while (capacity < bytes) capacity *= 2u;
-    destroy_buffer(s.arena);
-    create_buffer(s.arena, capacity, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+    destroy_buffer(slot.arena);
+    create_buffer(slot.arena, capacity, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    VkDescriptorBufferInfo bi{s.arena.buffer, 0, sizeof(Uniform)};
+    VkDescriptorBufferInfo bi{slot.arena.buffer, 0, sizeof(Uniform)};
     VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    wr.dstSet = s.uniform_set;
+    wr.dstSet = slot.uniform_set;
     wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     wr.descriptorCount = 1;
     wr.pBufferInfo = &bi;
     vkUpdateDescriptorSets(s.device, 1, &wr, 0, nullptr);
-    update_model_descriptors();
+    update_model_descriptors(slot);
     s.report.upload_capacity_bytes = capacity;
 }
 #ifdef _WIN32
@@ -1175,7 +1342,7 @@ void report_local_video_memory(const State &s, std::uint64_t vblank) noexcept {
 #endif
 
 void report_gpu_execution(State &s) noexcept {
-    if (!s.execution_vblank) return;
+    if (!s.execution_queries || !s.execution_vblank) return;
     const auto vblank = *s.execution_vblank;
     s.execution_vblank.reset();
     std::array<std::uint64_t, 2> ticks{};
@@ -1187,13 +1354,12 @@ void report_gpu_execution(State &s) noexcept {
                      static_cast<unsigned long long>(vblank), elapsed * s.execution_tick_ns / 1000.0);
 }
 
-void publish_frame_readback(State &s) {
-    const auto &source = s.readback[s.write_readback_slot];
+void publish_frame_readback(State &s, std::size_t readback_slot) {
+    const auto &source = s.readback[readback_slot];
     if (s.readback[1].mapped) {
-        // The fence has completed this slot. Keep it readable while the next
-        // submission writes the other slot.
-        s.published_readback_slot = s.write_readback_slot;
-        s.write_readback_slot ^= 1u;
+        // The fence has completed this slot. Keep it readable while the other
+        // slot writes the next submission.
+        s.published_readback_slot = readback_slot;
         s.report.game_frame_readback_bytes = source.size;
         return;
     }
@@ -1209,43 +1375,58 @@ void publish_frame_readback(State &s) {
 
 void begin_commands() {
     auto &s = state();
-    check(vkResetCommandPool(s.device, s.commands, 0), "vkResetCommandPool");
-    s.cursor = 0;
+    auto &slot = active_frame(s);
+    check(vkResetCommandPool(s.device, slot.commands, 0), "vkResetCommandPool");
+    slot.cursor = 0;
     s.bound = {};
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(vkBeginCommandBuffer(s.command, &bi), "vkBeginCommandBuffer");
+    check(vkBeginCommandBuffer(slot.command, &bi), "vkBeginCommandBuffer");
     if (s.execution_queries) {
-        vkCmdResetQueryPool(s.command, s.execution_queries, 0, 2);
-        vkCmdWriteTimestamp(s.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.execution_queries, 0);
+        vkCmdResetQueryPool(slot.command, s.execution_queries, 0, 2);
+        vkCmdWriteTimestamp(slot.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.execution_queries, 0);
     }
     s.recording = true;
 }
 enum class Submission { Setup, UploadFlush, Frame };
 
-void submit(Submission type, bool wait = true, std::optional<std::uint64_t> vblank = std::nullopt) {
+void submit(Submission type, bool wait = true, std::optional<std::uint64_t> vblank = std::nullopt,
+            VkSemaphore wait_semaphore = VK_NULL_HANDLE, VkSemaphore signal_semaphore = VK_NULL_HANDLE) {
     auto &s = state();
+    auto &slot = active_frame(s);
     end_pass();
     if (s.execution_queries && vblank)
-        vkCmdWriteTimestamp(s.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.execution_queries, 1);
-    check(vkEndCommandBuffer(s.command), "vkEndCommandBuffer");
+        vkCmdWriteTimestamp(slot.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.execution_queries, 1);
+    check(vkEndCommandBuffer(slot.command), "vkEndCommandBuffer");
     s.recording = false;
-    check(vkResetFences(s.device, 1, &s.fence), "vkResetFences");
+    check(vkResetFences(s.device, 1, &slot.fence), "vkResetFences");
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &s.command;
+    si.pCommandBuffers = &slot.command;
+    if (wait_semaphore != VK_NULL_HANDLE) {
+        si.waitSemaphoreCount = 1;
+        si.pWaitSemaphores = &wait_semaphore;
+        si.pWaitDstStageMask = &wait_stage;
+    }
+    if (signal_semaphore != VK_NULL_HANDLE) {
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &signal_semaphore;
+    }
     using Clock = std::chrono::steady_clock;
     const auto enqueue_started = s.timing_diagnostic ? Clock::now() : Clock::time_point{};
-    check(vkQueueSubmit(s.queue, 1, &si, s.fence), "vkQueueSubmit");
+    check(vkQueueSubmit(s.queue, 1, &si, slot.fence), "vkQueueSubmit");
     if (s.timing_diagnostic) {
         ++s.report.perf_queue_submit_calls;
         s.report.perf_queue_submit_ns +=
             std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - enqueue_started).count();
     }
-    if (s.execution_queries) s.execution_vblank = vblank;
+    slot.execution_vblank = s.execution_queries ? vblank : std::nullopt;
+    if (s.execution_queries && wait) s.execution_vblank = vblank;
     if (wait) {
         const auto wait_started = s.timing_diagnostic ? Clock::now() : Clock::time_point{};
-        check(vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 10'000'000'000ull), "vkWaitForFences");
+        check(vkWaitForFences(s.device, 1, &slot.fence, VK_TRUE, 10'000'000'000ull), "vkWaitForFences");
+        slot.submitted = false;
         if (s.timing_diagnostic) {
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - wait_started).count();
             if (type == Submission::Frame) {
@@ -1258,7 +1439,7 @@ void submit(Submission type, bool wait = true, std::optional<std::uint64_t> vbla
             }
         }
     } else {
-        s.pending_submission = true;
+        slot.submitted = true;
     }
 }
 void upload(Image &image, std::span<const std::byte> pixels) {
@@ -1269,13 +1450,14 @@ void upload(Image &image, std::span<const std::byte> pixels) {
     std::size_t offset = 0;
     // Texture-heavy HD frames may exceed the staging capacity cumulatively.
     // Submit completed uploads and reuse their memory only after the fence.
-    if (pixels.size() > s.arena.size - ((s.cursor + 3u) & ~VkDeviceSize(3u))) {
+    auto &slot = active_frame(s);
+    if (pixels.size() > slot.arena.size - ((slot.cursor + 3u) & ~VkDeviceSize(3u))) {
         submit(Submission::UploadFlush);
         ++s.report.upload_batch_flushes;
         begin_commands();
     }
     auto base = allocate(pixels.size(), 4);
-    std::memcpy(s.arena.mapped + base, pixels.data(), pixels.size());
+    std::memcpy(slot.arena.mapped + base, pixels.data(), pixels.size());
     auto w = image.width, h = image.height;
     for (unsigned level = 0; level < image.levels; ++level) {
         const auto bytes = std::size_t(w) * h * 4;
@@ -1291,7 +1473,7 @@ void upload(Image &image, std::span<const std::byte> pixels) {
         h = std::max(1u, h / 2);
     }
     transition(image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    vkCmdCopyBufferToImage(s.command, s.arena.buffer, image.image, image.layout, image.levels,
+    vkCmdCopyBufferToImage(slot.command, slot.arena.buffer, image.image, image.layout, image.levels,
                            copies.data());
     transition(image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     s.report.transfer_bytes += pixels.size();
@@ -1313,20 +1495,43 @@ void ensure_target(Target &t) {
     // Small offscreen effects must not each allocate/rasterize a full Retina
     // screen. Preserve the configured pixel density at their logical GE size.
     const bool small = t.address != s.display && t.logical_width < 480 && t.logical_height < 272;
-    const auto width = t.enhanced ? s.output_width :
-        (small ? std::max(1u, (s.width * t.logical_width + 240u) / 480u) : s.width);
-    const auto height = t.enhanced ? s.output_height :
-        (small ? std::max(1u, (s.height * t.logical_height + 136u) / 272u) : s.height);
-    if (t.color && t.color->width == width && t.color->height == height) return;
+    const bool world_canvas = s.dlss.active && t.address == 0x00088000u && t.logical_height > 272u &&
+                              s.dlss.world_canvas_height > s.height;
+    const auto width = t.enhanced
+        ? (world_canvas ? s.dlss.composed_canvas_width : s.output_width)
+        : (world_canvas ? s.dlss.world_canvas_width
+                        : (small ? std::max(1u, (s.width * t.logical_width + 240u) / 480u) : s.width));
+    const auto height = t.enhanced
+        ? (world_canvas ? s.dlss.composed_canvas_height : s.output_height)
+        : (world_canvas ? s.dlss.world_canvas_height
+                        : (small ? std::max(1u, (s.height * t.logical_height + 136u) / 272u) : s.height));
+    const bool use_msaa = !t.enhanced && s.sample_count != VK_SAMPLE_COUNT_1_BIT;
+    const bool has_msaa = t.msaa_color != nullptr;
+    if (t.color && t.color->width == width && t.color->height == height && use_msaa == has_msaa) return;
     if (t.framebuffer) vkDestroyFramebuffer(s.device, t.framebuffer, nullptr);
     t.framebuffer = VK_NULL_HANDLE;
     t.snapshot.reset();
+    t.msaa_color.reset();
+    t.msaa_depth.reset();
+    t.msaa_dirty = false;
+    t.needs_color_clear = false;
     t.epoch = 0;
-    t.color = create_image(width, height, 1, false, true, t.enhanced);
-    t.depth = create_image(width, height, 1, true);
-    std::array<VkImageView, 2> views{t.color->view, t.depth->view};
+    t.color = create_image(width, height, 1, false, !use_msaa, t.enhanced);
+    std::array<VkImageView, 2> views{};
+    if (use_msaa) {
+        t.depth.reset();
+        t.msaa_color = create_image(width, height, 1, false, true, false, VK_FORMAT_UNDEFINED, false,
+                                    nullptr, s.sample_count);
+        t.msaa_depth = create_image(width, height, 1, true, false, false, VK_FORMAT_UNDEFINED, false,
+                                    nullptr, s.sample_count);
+        views = {t.msaa_color->view, t.msaa_depth->view};
+        t.needs_color_clear = true;
+    } else {
+        t.depth = create_image(width, height, 1, true);
+        views = {t.color->view, t.depth->view};
+    }
     VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-    fi.renderPass = s.render_pass;
+    fi.renderPass = t.enhanced && s.single_render_pass ? s.single_render_pass : s.render_pass;
     fi.attachmentCount = 2;
     fi.pAttachments = views.data();
     fi.width = width;
@@ -1336,7 +1541,22 @@ void ensure_target(Target &t) {
     transition(*t.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkClearColorValue black{};
     VkImageSubresourceRange cr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    vkCmdClearColorImage(s.command, t.color->image, t.color->layout, &black, 1, &cr);
+    vkCmdClearColorImage(active_cmd(s), t.color->image, t.color->layout, &black, 1, &cr);
+}
+void resolve_target(Target &t) {
+    auto &s = state();
+    if (!t.msaa_color || !t.msaa_dirty) return;
+    end_pass();
+    transition(*t.msaa_color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    transition(*t.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkImageResolve region{};
+    region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.extent = {t.color->width, t.color->height, 1};
+    vkCmdResolveImage(active_cmd(s), t.msaa_color->image, t.msaa_color->layout,
+                      t.color->image, t.color->layout, 1, &region);
+    t.msaa_dirty = false;
+    ++s.report.vulkan_resolves;
 }
 void begin_target(Target &t) {
     auto &s = state();
@@ -1344,23 +1564,49 @@ void begin_target(Target &t) {
         return;
     end_pass();
     ensure_target(t);
-    if (t.epoch != s.epoch) {
-        transition(*t.depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        VkClearDepthStencilValue zero{0, 0};
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
-        vkCmdClearDepthStencilImage(s.command, t.depth->image, t.depth->layout, &zero, 1, &range);
-        t.epoch = s.epoch;
+    const auto command = active_cmd(s);
+    const bool new_epoch = t.epoch != s.epoch;
+    if (t.msaa_color) {
+        transition(*t.msaa_color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        transition(*t.msaa_depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    } else {
+        if (new_epoch) {
+            transition(*t.depth, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkClearDepthStencilValue zero{0, 0};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            vkCmdClearDepthStencilImage(command, t.depth->image, t.depth->layout, &zero, 1, &range);
+            t.epoch = s.epoch;
+        }
+        transition(*t.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        transition(*t.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
-    transition(*t.color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    transition(*t.depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    bi.renderPass = s.render_pass;
+    bi.renderPass = t.enhanced && s.single_render_pass ? s.single_render_pass : s.render_pass;
     bi.framebuffer = t.framebuffer;
     bi.renderArea.extent = {t.color->width, t.color->height};
-    vkCmdBeginRenderPass(s.command, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBeginRenderPass(command, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    if (t.msaa_color && (t.needs_color_clear || new_epoch)) {
+        std::array<VkClearAttachment, 2> clears{};
+        std::uint32_t clear_count = 0u;
+        if (t.needs_color_clear) {
+            clears[clear_count].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            clears[clear_count].colorAttachment = 0u;
+            ++clear_count;
+            t.needs_color_clear = false;
+        }
+        if (new_epoch) {
+            clears[clear_count].aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            clears[clear_count].clearValue.depthStencil = {0.0f, 0u};
+            ++clear_count;
+            t.epoch = s.epoch;
+        }
+        const VkClearRect rect{{{0, 0}, {t.color->width, t.color->height}}, 0u, 1u};
+        vkCmdClearAttachments(command, clear_count, clears.data(), 1u, &rect);
+    }
     s.in_pass = true;
     s.current = &t;
     t.rendered = true;
+    if (t.msaa_color) t.msaa_dirty = true;
 }
 
 Target &enhanced_target(std::unique_ptr<Target> &target, const Target &source) {
@@ -1376,13 +1622,13 @@ Target &enhanced_target(std::unique_ptr<Target> &target, const Target &source) {
     return *target;
 }
 
-void render_motion(Target &target, const GeTemporalMatrix &previous_from_current,
+void render_motion(Image &color, Image &depth, const GeTemporalMatrix &previous_from_current,
                    const std::array<float, 2> &jitter, bool reset) {
     auto &s = state();
     auto &d = s.dlss;
     auto &h = d.history;
-    std::array<Image *, 6> resources{target.depth.get(), reset ? target.depth.get() : h.depth.get(),
-        target.color.get(), reset ? target.color.get() : h.color.get(), d.motion.get(), d.bias.get()};
+    std::array<Image *, 6> resources{&depth, reset ? &depth : h.depth.get(),
+        &color, reset ? &color : h.color.get(), d.motion.get(), d.bias.get()};
     std::array<VkDescriptorImageInfo, 6> images{};
     std::array<VkWriteDescriptorSet, 6> writes{};
     for (std::uint32_t i = 0; i < images.size(); ++i) {
@@ -1401,11 +1647,12 @@ void render_motion(Target &target, const GeTemporalMatrix &previous_from_current
         std::uint32_t reset;
     } push{previous_from_current, jitter, h.jitter, reset ? 1u : 0u};
     static_assert(sizeof(Push) == 84);
-    vkCmdBindPipeline(s.command, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline);
-    vkCmdBindDescriptorSets(s.command, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline_layout, 0, 1,
+    const auto command = active_cmd(s);
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, d.pipeline_layout, 0, 1,
                             &d.descriptor, 0, nullptr);
-    vkCmdPushConstants(s.command, d.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    vkCmdDispatch(s.command, (target.color->width + 7u) / 8u, (target.color->height + 7u) / 8u, 1);
+    vkCmdPushConstants(command, d.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+    vkCmdDispatch(command, (color.width + 7u) / 8u, (color.height + 7u) / 8u, 1);
     transition(*d.motion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     transition(*d.bias, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
@@ -1416,7 +1663,12 @@ bool reconstruct_temporal_scene(Target &target, const GeTemporalMatrix &world_to
                                 std::uint64_t vblank) {
     auto &s = state();
     auto &d = s.dlss;
-    if (target.color->width != s.width || target.color->height != s.height) return false;
+    const bool world_canvas = target.address == 0x00088000u &&
+                              target.color->width == d.world_canvas_width &&
+                              target.color->height == d.world_canvas_height &&
+                              d.world_canvas_height > s.height;
+    if (!world_canvas && (target.color->width != s.width || target.color->height != s.height))
+        return false;
     end_pass();
     auto &history = d.history;
     if (!d.motion) {
@@ -1425,11 +1677,23 @@ bool reconstruct_temporal_scene(Target &target, const GeTemporalMatrix &world_to
         history.color = create_image(s.width, s.height);
         history.depth = create_image(s.width, s.height, 1, true);
     }
+    if (world_canvas && !d.crop_color) {
+        d.crop_color = create_image(s.width, s.height, 1, false, false, true);
+        d.crop_depth = create_image(s.width, s.height, 1, true);
+        d.upscale_color = create_image(s.output_width, s.output_height, 1, false, false, true);
+    }
     auto &output = enhanced_target(d.scene, target);
+    Image &in_color = world_canvas ? *d.crop_color : *target.color;
+    Image &in_depth = world_canvas ? *d.crop_depth : *target.depth;
+    Image &out_color = world_canvas ? *d.upscale_color : *output.color;
+    if (world_canvas) {
+        copy_subrect_image(*target.color, in_color, s.width, s.height);
+        copy_subrect_image(*target.depth, in_depth, s.width, s.height);
+    }
     const auto previous_from_current = ge_temporal_multiply(history.world_to_clip, clip_to_world);
     const bool reset = !history.vblank || vblank > history.vblank + 4 || history.target != target.address;
-    render_motion(target, previous_from_current, jitter, reset);
-    transition(*output.color, VK_IMAGE_LAYOUT_GENERAL);
+    render_motion(in_color, in_depth, previous_from_current, jitter, reset);
+    transition(out_color, VK_IMAGE_LAYOUT_GENERAL);
     const auto resource = [](const Image &image) {
         return VulkanDlssImage{image.image, image.view, image.format, image.width, image.height};
     };
@@ -1442,12 +1706,12 @@ bool reconstruct_temporal_scene(Target &target, const GeTemporalMatrix &world_to
         const float far_plane = std::clamp(std::max(near_depth, far_depth), near_plane + 1.0f, 10000.0f);
         const float fov = 2.0f * std::atan(1.0f / std::abs(p[5]));
         const float milliseconds = reset ? 16.67f : static_cast<float>(vblank - history.vblank) * 16.67f;
-        reconstructed = d.fsr->evaluate(s.command, resource(*target.color), resource(*target.depth),
-            resource(*d.motion), resource(*d.bias), resource(*output.color), jitter[0], jitter[1],
+        reconstructed = d.fsr->evaluate(active_cmd(s), resource(in_color), resource(in_depth),
+            resource(*d.motion), resource(*d.bias), resource(out_color), jitter[0], jitter[1],
             milliseconds, near_plane, far_plane, fov, reset);
     } else {
-        reconstructed = d.sdk->evaluate(s.command, resource(*target.color), resource(*target.depth),
-            resource(*d.motion), resource(*d.bias), resource(*output.color), jitter[0], jitter[1], reset, d.preset);
+        reconstructed = d.sdk->evaluate(active_cmd(s), resource(in_color), resource(in_depth),
+            resource(*d.motion), resource(*d.bias), resource(out_color), jitter[0], jitter[1], reset, d.preset);
     }
     if (!reconstructed) {
         d.active = s.report.dlss_active = s.report.fsr_temporal_active = false;
@@ -1456,12 +1720,16 @@ bool reconstruct_temporal_scene(Target &target, const GeTemporalMatrix &world_to
         std::cerr << "[temporal upscaling] evaluation failed; using spatial scaling for this session\n";
         return false;
     }
-    copy_temporal_image(*target.color, *history.color);
-    copy_temporal_image(*target.depth, *history.depth);
+    copy_temporal_image(in_color, *history.color);
+    copy_temporal_image(in_depth, *history.depth);
     history.world_to_clip = world_to_clip;
     history.jitter = jitter;
     history.vblank = vblank;
     history.target = target.address;
+    if (world_canvas) {
+        blit_target_image(*target.color, *output.color);
+        copy_subrect_image(out_color, *output.color, s.output_width, s.output_height);
+    }
     blit_target_image(*target.depth, *output.depth);
     output.epoch = s.epoch;
     output.rendered = true;
@@ -1588,7 +1856,7 @@ VkColorComponentFlags color_mask(const GeGpuDrawDescriptor &d) {
             mask |= 1u << i;
     return mask;
 }
-VkPipeline pipeline_for(const Batch &batch) {
+VkPipeline pipeline_for(const Batch &batch, bool single_sample = false) {
     auto &s = state();
     auto &d = batch.draw;
     bool clear = d.clear_mode;
@@ -1602,7 +1870,8 @@ VkPipeline pipeline_for(const Batch &batch) {
                         (std::uint64_t(cull) << 12) |
                         (std::uint64_t(batch.transform.accept_counter_clockwise) << 13) |
                         (std::uint64_t(batch.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) << 14) |
-                        (std::uint64_t(batch.packed) << 15) | (std::uint64_t(batch.raw) << 16);
+                        (std::uint64_t(batch.packed) << 15) | (std::uint64_t(batch.raw) << 16) |
+                        (std::uint64_t(single_sample && s.single_render_pass != VK_NULL_HANDLE) << 17);
     auto it = s.pipelines.find(key);
     if (it != s.pipelines.end())
         return it->second;
@@ -1654,7 +1923,7 @@ VkPipeline pipeline_for(const Batch &batch) {
     rs.lineWidth = 1;
     VkPipelineMultisampleStateCreateInfo ms{
         VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = single_sample ? VK_SAMPLE_COUNT_1_BIT : s.sample_count;
     VkPipelineDepthStencilStateCreateInfo ds{
         VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.depthTestEnable = depth;
@@ -1696,7 +1965,7 @@ VkPipeline pipeline_for(const Batch &batch) {
     ci.pColorBlendState = &cb;
     ci.pDynamicState = &dy;
     ci.layout = s.pipeline_layout;
-    ci.renderPass = s.render_pass;
+    ci.renderPass = single_sample && s.single_render_pass ? s.single_render_pass : s.render_pass;
     VkPipeline p{};
     check(vkCreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1, &ci, nullptr, &p),
           "vkCreateGraphicsPipelines");
@@ -1757,7 +2026,7 @@ void fail(const char *where, const std::exception &e) {
         " target_bytes=" + std::to_string(s.report.resident_target_bytes) +
         " targets=" + std::to_string(s.targets.size()) +
         " pipelines=" + std::to_string(s.pipelines.size()) +
-        " upload_bytes=" + std::to_string(s.cursor) +
+        " upload_bytes=" + std::to_string(active_frame(s).cursor) +
         " batches=" + std::to_string(s.batches.size());
     std::cerr << "[Vulkan] " << s.report.message << '\n';
 }
@@ -1774,15 +2043,21 @@ void set_texture_image(Texture &texture, std::shared_ptr<Image> image) {
         s.cached_image_bytes += texture.image->allocated_bytes;
 }
 
+std::span<const std::byte> pending_span(const Texture &texture) noexcept {
+    return !texture.pending.empty() ? std::span<const std::byte>(texture.pending) : texture.pending_view;
+}
+
 void clear_pending_texture(Texture &texture) {
-    state().pending_texture_bytes -= texture.pending.size();
+    state().pending_texture_bytes -= pending_span(texture).size();
     texture.pending.clear();
+    texture.pending_view = {};
+    texture.pending_owner.reset();
 }
 
 void retain_frame_image(const std::shared_ptr<Image> &image) {
     auto &s = state();
     if (!s.async_readback || image->retained_epoch == s.epoch) return;
-    s.inflight_images.push_back(image);
+    active_frame(s).inflight_images.push_back(image);
     image->retained_epoch = s.epoch;
     ++s.report.inflight_image_references;
 }
@@ -1926,9 +2201,968 @@ void report_cache_memory() {
     s.report.resident_target_count = s.targets.size();
     s.report.resident_target_bytes = 0;
     for (const auto &[key, target] : s.targets)
-        for (const auto &image : {target->color, target->depth, target->snapshot})
+        for (const auto &image : {target->color, target->depth, target->snapshot,
+                                  target->msaa_color, target->msaa_depth})
             if (image) s.report.resident_target_bytes += image->allocated_bytes;
 }
+
+void destroy_cloud_targets(State &s) noexcept {
+    auto &c = s.clouds;
+    if (s.device) {
+        for (auto &fb : c.history_fb) {
+            if (fb) vkDestroyFramebuffer(s.device, fb, nullptr);
+            fb = VK_NULL_HANDLE;
+        }
+        if (c.march_fb) {
+            vkDestroyFramebuffer(s.device, c.march_fb, nullptr);
+            c.march_fb = VK_NULL_HANDLE;
+        }
+    }
+    c.history[0].reset();
+    c.history[1].reset();
+    c.march.reset();
+    c.cloud_width = c.cloud_height = 0u;
+    c.history_valid = false;
+    c.history_index = c.temporal_frame = 0u;
+}
+
+void destroy_clouds(State &s) noexcept {
+    destroy_cloud_targets(s);
+    auto &c = s.clouds;
+    if (s.device) {
+        for (auto *p : {&c.march_pipeline, &c.resolve_pipeline, &c.composite_pipeline, &c.single_composite_pipeline}) {
+            if (*p) vkDestroyPipeline(s.device, *p, nullptr);
+            *p = VK_NULL_HANDLE;
+        }
+        if (c.offscreen_pass) {
+            vkDestroyRenderPass(s.device, c.offscreen_pass, nullptr);
+            c.offscreen_pass = VK_NULL_HANDLE;
+        }
+        for (auto *sh : {&c.vert_shader, &c.march_shader, &c.resolve_shader, &c.composite_shader}) {
+            if (*sh) vkDestroyShaderModule(s.device, *sh, nullptr);
+            *sh = VK_NULL_HANDLE;
+        }
+        if (c.pipeline_layout) {
+            vkDestroyPipelineLayout(s.device, c.pipeline_layout, nullptr);
+            c.pipeline_layout = VK_NULL_HANDLE;
+        }
+        if (c.layout) {
+            vkDestroyDescriptorSetLayout(s.device, c.layout, nullptr);
+            c.layout = VK_NULL_HANDLE;
+        }
+        if (c.sampler) {
+            vkDestroySampler(s.device, c.sampler, nullptr);
+            c.sampler = VK_NULL_HANDLE;
+        }
+        for (auto &ubo : c.ubos) destroy_buffer(ubo);
+        if (s.descriptors && c.sets[0][0]) {
+            std::array<VkDescriptorSet, kFramesInFlight * 3> flat{};
+            std::size_t idx = 0u;
+            for (const auto &frame_sets : c.sets)
+                for (VkDescriptorSet set : frame_sets) flat[idx++] = set;
+            vkFreeDescriptorSets(s.device, s.descriptors, static_cast<std::uint32_t>(flat.size()), flat.data());
+        }
+    }
+    c.sets = {};
+    c.available = false;
+    s.report.volumetric_clouds_active = false;
+}
+
+VkPipeline create_cloud_graphics_pipeline(State &s, VkShaderModule frag, VkRenderPass pass,
+                                          VkSampleCountFlagBits samples, bool composite) {
+    auto &c = s.clouds;
+    const std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+         VK_SHADER_STAGE_VERTEX_BIT, c.vert_shader, "main", nullptr},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+         VK_SHADER_STAGE_FRAGMENT_BIT, frag, "main", nullptr}}};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = samples;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    ds.depthTestEnable = composite ? VK_TRUE : VK_FALSE;
+    ds.depthWriteEnable = VK_FALSE;
+    ds.depthCompareOp = composite ? VK_COMPARE_OP_EQUAL : VK_COMPARE_OP_ALWAYS;
+    VkPipelineColorBlendAttachmentState blend{};
+    if (composite) {
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.colorBlendOp = VK_BLEND_OP_ADD;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.alphaBlendOp = VK_BLEND_OP_ADD;
+        blend.colorWriteMask =
+            VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
+    } else {
+        blend.blendEnable = VK_FALSE;
+        blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                               VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    }
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &blend;
+    const std::array<VkDynamicState, 2> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dy.dynamicStateCount = static_cast<std::uint32_t>(dyn.size());
+    dy.pDynamicStates = dyn.data();
+    VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pci.stageCount = static_cast<std::uint32_t>(stages.size());
+    pci.pStages = stages.data();
+    pci.pVertexInputState = &vi;
+    pci.pInputAssemblyState = &ia;
+    pci.pViewportState = &vp;
+    pci.pRasterizationState = &rs;
+    pci.pMultisampleState = &ms;
+    pci.pDepthStencilState = &ds;
+    pci.pColorBlendState = &cb;
+    pci.pDynamicState = &dy;
+    pci.layout = c.pipeline_layout;
+    pci.renderPass = pass;
+    VkPipeline pipeline{};
+    check(vkCreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipeline),
+          "vkCreateGraphicsPipelines(cloud)");
+    return pipeline;
+}
+
+void create_cloud_composite_pipelines(State &s) {
+    auto &c = s.clouds;
+    if (c.composite_pipeline) {
+        vkDestroyPipeline(s.device, c.composite_pipeline, nullptr);
+        c.composite_pipeline = VK_NULL_HANDLE;
+    }
+    if (c.single_composite_pipeline) {
+        vkDestroyPipeline(s.device, c.single_composite_pipeline, nullptr);
+        c.single_composite_pipeline = VK_NULL_HANDLE;
+    }
+    c.composite_pipeline = create_cloud_graphics_pipeline(
+        s, c.composite_shader, s.render_pass, s.sample_count, true);
+    if (s.single_render_pass) {
+        c.single_composite_pipeline = create_cloud_graphics_pipeline(
+            s, c.composite_shader, s.single_render_pass, VK_SAMPLE_COUNT_1_BIT, true);
+    }
+}
+
+void create_cloud_targets(State &s) {
+    destroy_cloud_targets(s);
+    auto &c = s.clouds;
+    const std::uint32_t divisor = std::clamp<std::uint32_t>(
+        vcs_configuration().volumetric_clouds.downscale_div, 1u, 8u);
+    std::uint32_t cloud_width = std::max(2u, (s.width + divisor - 1u) / divisor);
+    std::uint32_t cloud_height = std::max(2u, (s.height + divisor - 1u) / divisor);
+    cloud_width = (cloud_width + 1u) & ~1u;
+    cloud_height = (cloud_height + 1u) & ~1u;
+    c.cloud_width = cloud_width;
+    c.cloud_height = cloud_height;
+    c.history[0] = create_image(cloud_width, cloud_height, 1, false, true, false, c.format);
+    c.history[1] = create_image(cloud_width, cloud_height, 1, false, true, false, c.format);
+    c.march = create_image(std::max(1u, cloud_width / 2u), std::max(1u, cloud_height / 2u),
+                           1, false, true, false, c.format);
+    const auto make_fb = [&](const Image &img) {
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fi.renderPass = c.offscreen_pass;
+        fi.attachmentCount = 1;
+        fi.pAttachments = &img.view;
+        fi.width = img.width;
+        fi.height = img.height;
+        fi.layers = 1;
+        VkFramebuffer fb{};
+        check(vkCreateFramebuffer(s.device, &fi, nullptr, &fb), "vkCreateFramebuffer(cloud)");
+        return fb;
+    };
+    c.history_fb[0] = make_fb(*c.history[0]);
+    c.history_fb[1] = make_fb(*c.history[1]);
+    c.march_fb = make_fb(*c.march);
+}
+
+void create_clouds(State &s) {
+    if (!vcs_configuration().volumetric_clouds.enabled) {
+        destroy_clouds(s);
+        return;
+    }
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(s.physical, s.clouds.format, &fp);
+    if ((fp.optimalTilingFeatures & (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                     VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) !=
+        (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
+        std::cerr << "[CloudWorks] VK_FORMAT_R16G16B16A16_SFLOAT unsupported for clouds\n";
+        return;
+    }
+    auto &c = s.clouds;
+    if (!c.layout) {
+        const std::array<VkDescriptorSetLayoutBinding, 3> bindings{{
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}};
+        VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        dsl.bindingCount = static_cast<std::uint32_t>(bindings.size());
+        dsl.pBindings = bindings.data();
+        check(vkCreateDescriptorSetLayout(s.device, &dsl, nullptr, &c.layout),
+              "vkCreateDescriptorSetLayout(cloud)");
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &c.layout;
+        check(vkCreatePipelineLayout(s.device, &pli, nullptr, &c.pipeline_layout),
+              "vkCreatePipelineLayout(cloud)");
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.maxLod = 1.0f;
+        check(vkCreateSampler(s.device, &si, nullptr, &c.sampler), "vkCreateSampler(cloud)");
+        const auto make_shader = [&](const std::uint32_t *code, std::size_t bytes, VkShaderModule &out) {
+            VkShaderModuleCreateInfo sci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            sci.codeSize = bytes;
+            sci.pCode = code;
+            check(vkCreateShaderModule(s.device, &sci, nullptr, &out), "vkCreateShaderModule(cloud)");
+        };
+        make_shader(psp_ge_clouds_vert_spv, sizeof(psp_ge_clouds_vert_spv), c.vert_shader);
+        make_shader(psp_ge_clouds_march_spv, sizeof(psp_ge_clouds_march_spv), c.march_shader);
+        make_shader(psp_ge_clouds_resolve_spv, sizeof(psp_ge_clouds_resolve_spv), c.resolve_shader);
+        make_shader(psp_ge_clouds_composite_spv, sizeof(psp_ge_clouds_composite_spv), c.composite_shader);
+
+        VkAttachmentDescription att{};
+        att.format = c.format;
+        att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &ref;
+        std::array<VkSubpassDependency, 2> deps{};
+        deps[0] = {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0};
+        deps[1] = {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                   VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                   VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                   VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0};
+        VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        rpi.dependencyCount = static_cast<std::uint32_t>(deps.size());
+        rpi.pDependencies = deps.data();
+        check(vkCreateRenderPass(s.device, &rpi, nullptr, &c.offscreen_pass),
+              "vkCreateRenderPass(cloud)");
+        c.march_pipeline = create_cloud_graphics_pipeline(
+            s, c.march_shader, c.offscreen_pass, VK_SAMPLE_COUNT_1_BIT, false);
+        c.resolve_pipeline = create_cloud_graphics_pipeline(
+            s, c.resolve_shader, c.offscreen_pass, VK_SAMPLE_COUNT_1_BIT, false);
+
+        const VkDeviceSize stride = std::max<VkDeviceSize>(256u, s.uniform_alignment);
+        std::array<VkDescriptorSetLayout, kFramesInFlight * 3> layouts;
+        layouts.fill(c.layout);
+        std::array<VkDescriptorSet, kFramesInFlight * 3> flat{};
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = s.descriptors;
+        ai.descriptorSetCount = static_cast<std::uint32_t>(layouts.size());
+        ai.pSetLayouts = layouts.data();
+        check(vkAllocateDescriptorSets(s.device, &ai, flat.data()), "vkAllocateDescriptorSets(cloud)");
+        std::size_t idx = 0u;
+        for (std::size_t f = 0u; f < kFramesInFlight; ++f) {
+            create_buffer(c.ubos[f], stride * 3u, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+            for (std::size_t p = 0u; p < 3u; ++p) c.sets[f][p] = flat[idx++];
+        }
+    }
+    create_cloud_composite_pipelines(s);
+    create_cloud_targets(s);
+    c.available = true;
+    s.report.volumetric_clouds_active = true;
+}
+
+bool invert_cloud_matrix(const std::array<float, 16> &matrix,
+                         std::array<double, 16> &inverse) noexcept {
+    double rows[4][8]{};
+    double scale = 0.0;
+    for (std::size_t row = 0u; row < 4u; ++row) {
+        for (std::size_t column = 0u; column < 4u; ++column) {
+            const double value = matrix[column * 4u + row];
+            if (!std::isfinite(value)) return false;
+            rows[row][column] = value;
+            scale = std::max(scale, std::abs(value));
+        }
+        rows[row][4u + row] = 1.0;
+    }
+    if (!(scale > 0.0)) return false;
+    const double epsilon = scale * 1.0e-12;
+    for (std::size_t column = 0u; column < 4u; ++column) {
+        std::size_t pivot = column;
+        for (std::size_t row = column + 1u; row < 4u; ++row) {
+            if (std::abs(rows[row][column]) > std::abs(rows[pivot][column])) pivot = row;
+        }
+        if (std::abs(rows[pivot][column]) <= epsilon) return false;
+        if (pivot != column) {
+            for (std::size_t entry = 0u; entry < 8u; ++entry)
+                std::swap(rows[pivot][entry], rows[column][entry]);
+        }
+        const double divisor = rows[column][column];
+        for (double &entry : rows[column]) entry /= divisor;
+        for (std::size_t row = 0u; row < 4u; ++row) {
+            if (row == column) continue;
+            const double factor = rows[row][column];
+            for (std::size_t entry = 0u; entry < 8u; ++entry)
+                rows[row][entry] -= factor * rows[column][entry];
+        }
+    }
+    std::array<double, 16> result{};
+    for (std::size_t row = 0u; row < 4u; ++row) {
+        for (std::size_t column = 0u; column < 4u; ++column) {
+            const double value = rows[row][4u + column];
+            if (!std::isfinite(value)) return false;
+            result[column * 4u + row] = value;
+        }
+    }
+    inverse = result;
+    return true;
+}
+
+const CloudCameraCandidate *select_cloud_camera(const State &s) noexcept {
+    constexpr std::uint32_t kVcsWorldFramebuffer = 0x00088000u;
+    const CloudCameraCandidate *best_world = nullptr;
+    for (const CloudCameraCandidate &candidate : s.cloud_cameras) {
+        if ((candidate.target & address_mask) != kVcsWorldFramebuffer ||
+            candidate.occluding_weight == 0u)
+            continue;
+        if (!best_world || candidate.occluding_weight > best_world->occluding_weight ||
+            (candidate.occluding_weight == best_world->occluding_weight &&
+             candidate.weight > best_world->weight))
+            best_world = &candidate;
+    }
+    return best_world;
+}
+
+CloudUniformData cloud_present_constants(const State &s) noexcept {
+    CloudUniformData out{};
+    const auto &config = vcs_configuration().volumetric_clouds;
+    if (!config.enabled || s.cloud_cameras.empty()) return out;
+    const CloudCameraCandidate *camera = select_cloud_camera(s);
+    if (!camera) return out;
+    GeCloudCameraFrame frame{};
+    if (!ge_cloud_camera_frame_from_view(camera->view, frame)) return out;
+    const auto target_it = s.targets.find(camera->target);
+    const float logical_width = static_cast<float>(std::max<std::uint32_t>(
+        1u, target_it != s.targets.end() ? target_it->second->logical_width : 480u));
+    const float logical_height = static_cast<float>(std::max<std::uint32_t>(
+        1u, target_it != s.targets.end() ? target_it->second->logical_height : 272u));
+    const float x_a = camera->viewport[0] * (2.0f / logical_width);
+    const float y_a = camera->viewport[1] * (2.0f / logical_height);
+    const float x_b = (camera->viewport[2] - camera->viewport[4]) * (2.0f / logical_width) - 1.0f;
+    const float y_b = (camera->viewport[3] - camera->viewport[5]) * (2.0f / logical_height) - 1.0f;
+    if (!std::isfinite(x_a) || !std::isfinite(y_a) ||
+        std::abs(x_a) < 1.0e-6f || std::abs(y_a) < 1.0e-6f)
+        return out;
+
+    std::array<float, 16> effective_projection{};
+    for (std::size_t column = 0u; column < 4u; ++column) {
+        const std::size_t base = column * 4u;
+        effective_projection[base + 0u] = x_a * camera->projection[base + 0u] + x_b * camera->projection[base + 3u];
+        effective_projection[base + 1u] = -y_a * camera->projection[base + 1u] - y_b * camera->projection[base + 3u];
+        effective_projection[base + 2u] = camera->projection[base + 2u];
+        effective_projection[base + 3u] = camera->projection[base + 3u];
+    }
+    std::array<double, 16> inverse_projection{};
+    if (!invert_cloud_matrix(effective_projection, inverse_projection)) return out;
+
+    const auto view_direction = [&](double ndc_x, double ndc_y, std::array<double, 3> &direction) {
+        const std::array<double, 4> clip{ndc_x, ndc_y, 0.5, 1.0};
+        std::array<double, 4> point{};
+        for (std::size_t row = 0u; row < 4u; ++row)
+            for (std::size_t column = 0u; column < 4u; ++column)
+                point[row] += inverse_projection[column * 4u + row] * clip[column];
+        if (!std::isfinite(point[3]) || std::abs(point[3]) < 1.0e-12) return false;
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            direction[axis] = point[axis] / point[3];
+            if (!std::isfinite(direction[axis])) return false;
+        }
+        return true;
+    };
+    std::array<double, 3> center_view{}, right_view{}, up_view{};
+    if (!view_direction(0.0, 0.0, center_view) ||
+        !view_direction(1.0, 0.0, right_view) ||
+        !view_direction(0.0, 1.0, up_view))
+        return out;
+    const auto to_world = [&](const std::array<double, 3> &value) {
+        return std::array<double, 3>{
+            frame.view_to_world[0] * value[0] + frame.view_to_world[1] * value[1] + frame.view_to_world[2] * value[2],
+            frame.view_to_world[3] * value[0] + frame.view_to_world[4] * value[1] + frame.view_to_world[5] * value[2],
+            frame.view_to_world[6] * value[0] + frame.view_to_world[7] * value[1] + frame.view_to_world[8] * value[2]};
+    };
+    const std::array<double, 3> center_world = to_world(center_view);
+    const std::array<double, 3> right_world = to_world(right_view);
+    const std::array<double, 3> up_world = to_world(up_view);
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        const double ray_right = right_world[axis] - center_world[axis];
+        const double ray_up = up_world[axis] - center_world[axis];
+        if (!std::isfinite(ray_right) || !std::isfinite(ray_up) || !std::isfinite(center_world[axis]))
+            return {};
+        out.ray_right_time[axis] = static_cast<float>(ray_right);
+        out.ray_up_seed[axis] = static_cast<float>(ray_up);
+        out.ray_forward_opacity[axis] = static_cast<float>(center_world[axis]);
+        out.camera_settings[axis] = camera->camera_position[axis];
+    }
+    out.ray_right_time[3] = static_cast<float>(s.epoch) * (1.0f / 60.0f);
+    out.ray_up_seed[3] = config.random_seed;
+    out.ray_forward_opacity[3] = config.opacity;
+    const std::uint32_t settings = std::clamp<std::uint32_t>(config.layers, 1u, 3u) |
+        (std::clamp<std::uint32_t>(config.shadow_steps, 2u, 8u) << 8u) | 0x10000u;
+    out.camera_settings[3] = std::bit_cast<float>(settings);
+    out.coverage_speed = {config.coverage_low, config.coverage_mid, config.coverage_high, config.speed};
+    out.sun_direction_day = {config.sun_direction_x, config.sun_direction_y, config.sun_direction_z, config.day_progression};
+    out.sun_color_atmosphere = {config.sun_color_r, config.sun_color_g, config.sun_color_b, config.atmosphere_density};
+    out.cloud_color_mist = {config.cloud_base_color_r, config.cloud_base_color_g, config.cloud_base_color_b, config.mist};
+    out.fog_color_start = {config.fog_color_r, config.fog_color_g, config.fog_color_b, config.fog_start};
+    out.brightness_padding[0] = config.brightness;
+    return out;
+}
+
+void record_clouds_into_world_target(State &s, Target &target, const CloudUniformData &clouds) {
+    auto &c = s.clouds;
+    const std::uint32_t previous_index = c.history_index & 1u;
+    const std::uint32_t current_index = 1u - previous_index;
+    const auto &previous = c.history[previous_index];
+    const auto &current = c.history[current_index];
+    const auto &config = vcs_configuration().volumetric_clouds;
+    CloudUniformData u_march = clouds;
+
+    float camera_delta_sq = 0.0f;
+    if (c.history_valid) {
+        for (std::size_t axis = 0u; axis < 3u; ++axis) {
+            const float d = u_march.camera_settings[axis] - c.previous_camera[axis];
+            camera_delta_sq += d * d;
+        }
+    }
+    const bool camera_cut = c.history_valid && camera_delta_sq > 2500.0f;
+    const bool full_current_frame = !c.history_valid || camera_cut;
+    for (std::size_t axis = 0u; axis < 3u; ++axis)
+        u_march.brightness_padding[1u + axis] = c.history_valid
+            ? c.previous_camera[axis] : u_march.camera_settings[axis];
+    constexpr std::array<std::array<float, 2>, 4> kBayerSlots{{
+        {{0.0f, 0.0f}}, {{1.0f, 1.0f}}, {{1.0f, 0.0f}}, {{0.0f, 1.0f}}}};
+    const auto &subpixel = kBayerSlots[c.temporal_frame & 3u];
+    const auto copy_prev = [&](std::array<float, 4> &dst, std::size_t off) {
+        for (std::size_t axis = 0u; axis < 3u; ++axis)
+            dst[axis] = c.history_valid
+                ? c.previous_ray_basis[off + axis]
+                : (off == 0u ? u_march.ray_right_time[axis]
+                   : off == 3u ? u_march.ray_up_seed[axis] : u_march.ray_forward_opacity[axis]);
+    };
+    copy_prev(u_march.prev_right_history, 0u);
+    copy_prev(u_march.prev_up_blend, 3u);
+    copy_prev(u_march.prev_forward_spatial, 6u);
+    u_march.prev_right_history[3] = c.history_valid && !camera_cut ? 1.0f : 0.0f;
+    u_march.prev_up_blend[3] = std::clamp(config.temporal_blend, 0.0f, 0.95f);
+    u_march.prev_forward_spatial[3] = std::clamp(config.temporal_denoise * 0.012f, 0.0f, 0.25f);
+    u_march.texel_subpixel = {
+        1.0f / static_cast<float>(current->width),
+        1.0f / static_cast<float>(current->height), subpixel[0], subpixel[1]};
+    u_march.control = {
+        full_current_frame ? 1.0f : 0.0f,
+        config.temporal_clamp <= 0.0f ? 1000.0f
+                                      : std::clamp(config.temporal_clamp * 2.0f, 0.5f, 16.0f),
+        0.0f, 0.0f};
+    CloudUniformData u_resolve = u_march;
+    u_resolve.control[0] = 0.0f;
+    CloudUniformData u_composite = u_resolve;
+
+    const VkDeviceSize stride = std::max<VkDeviceSize>(256u, s.uniform_alignment);
+    auto &ubo = c.ubos[s.frame_index];
+    std::memcpy(ubo.mapped, &u_march, sizeof(u_march));
+    std::memcpy(ubo.mapped + stride, &u_resolve, sizeof(u_resolve));
+    std::memcpy(ubo.mapped + stride * 2u, &u_composite, sizeof(u_composite));
+
+    end_pass();
+    const VkCommandBuffer cmd = active_cmd(s);
+    const auto update_set = [&](VkDescriptorSet set, const Image &tex0, const Image &tex1) {
+        const VkDescriptorImageInfo img0{c.sampler, tex0.view, tex0.layout};
+        const VkDescriptorImageInfo img1{c.sampler, tex1.view, tex1.layout};
+        const VkDescriptorBufferInfo buf{ubo.buffer, 0, sizeof(CloudUniformData)};
+        const std::array<VkWriteDescriptorSet, 3> writes{{
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1,
+             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img0, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1,
+             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &img1, nullptr, nullptr},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2, 0, 1,
+             VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &buf, nullptr}}};
+        vkUpdateDescriptorSets(s.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    };
+    const auto draw_offscreen = [&](Image &dst, VkFramebuffer fb, VkPipeline pipe,
+                                    VkDescriptorSet set, std::uint32_t dyn_offset) {
+        transition(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const VkClearValue clear_val{{{0.0f, 0.0f, 0.0f, 1.0f}}};
+        VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rp.renderPass = c.offscreen_pass;
+        rp.framebuffer = fb;
+        rp.renderArea = {{0, 0}, {dst.width, dst.height}};
+        rp.clearValueCount = 1;
+        rp.pClearValues = &clear_val;
+        vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        const VkViewport vp{0.0f, 0.0f, float(dst.width), float(dst.height), 0.0f, 1.0f};
+        const VkRect2D sc{{0, 0}, {dst.width, dst.height}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.pipeline_layout,
+                                0, 1, &set, 1, &dyn_offset);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+        transition(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    };
+
+    transition(*s.white, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (full_current_frame) {
+        update_set(c.sets[s.frame_index][0], *s.white, *s.white);
+        draw_offscreen(*current, c.history_fb[current_index], c.march_pipeline,
+                       c.sets[s.frame_index][0], 0u);
+    } else {
+        update_set(c.sets[s.frame_index][0], *s.white, *s.white);
+        draw_offscreen(*c.march, c.march_fb, c.march_pipeline, c.sets[s.frame_index][0], 0u);
+        transition(*previous, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        update_set(c.sets[s.frame_index][1], *c.march, *previous);
+        draw_offscreen(*current, c.history_fb[current_index], c.resolve_pipeline,
+                       c.sets[s.frame_index][1], static_cast<std::uint32_t>(stride));
+    }
+
+    c.history_index = current_index;
+    ++c.temporal_frame;
+    for (std::size_t axis = 0u; axis < 3u; ++axis) {
+        c.previous_camera[axis] = u_march.camera_settings[axis];
+        c.previous_ray_basis[axis] = u_march.ray_right_time[axis];
+        c.previous_ray_basis[3u + axis] = u_march.ray_up_seed[axis];
+        c.previous_ray_basis[6u + axis] = u_march.ray_forward_opacity[axis];
+    }
+    c.history_valid = true;
+    retain_frame_image(current);
+    retain_frame_image(c.march);
+
+    begin_target(target);
+    update_set(c.sets[s.frame_index][2], *current, *s.white);
+    const VkPipeline composite_pipe = target.enhanced && c.single_composite_pipeline
+        ? c.single_composite_pipeline : c.composite_pipeline;
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, composite_pipe);
+    const VkViewport vp{0.0f, 0.0f, float(target.color->width), float(target.color->height), 0.0f, 1.0f};
+    const VkRect2D sc{{0, 0}, {target.color->width, target.color->height}};
+    vkCmdSetViewport(cmd, 0, 1, &vp);
+    vkCmdSetScissor(cmd, 0, 1, &sc);
+    const auto dyn_off = static_cast<std::uint32_t>(stride * 2u);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c.pipeline_layout,
+                            0, 1, &c.sets[s.frame_index][2], 1, &dyn_off);
+    vkCmdDraw(cmd, 3, 1, 0, 0);
+    target.rendered = true;
+    if (target.msaa_color) target.msaa_dirty = true;
+    s.bound = {};
+}
+
+void destroy_hdr_targets(State &s) noexcept {
+    auto &h = s.hdr;
+    if (s.device) {
+        for (auto *fb : {&h.extract_fb, &h.combine_fb, &h.output_fb}) {
+            if (*fb) vkDestroyFramebuffer(s.device, *fb, nullptr);
+            *fb = VK_NULL_HANDLE;
+        }
+        for (std::size_t i = 0u; i < 3u; ++i) {
+            if (h.blur_h_fb[i]) vkDestroyFramebuffer(s.device, h.blur_h_fb[i], nullptr);
+            if (h.blur_v_fb[i]) vkDestroyFramebuffer(s.device, h.blur_v_fb[i], nullptr);
+            h.blur_h_fb[i] = h.blur_v_fb[i] = VK_NULL_HANDLE;
+        }
+    }
+    h.extract.reset();
+    h.combine.reset();
+    h.output.reset();
+    h.blur_h = {};
+    h.blur_v = {};
+    h.width = h.height = 0u;
+}
+
+void destroy_hdr_post(State &s) noexcept {
+    destroy_hdr_targets(s);
+    auto &h = s.hdr;
+    if (s.device) {
+        for (auto *p : {&h.extract_pipe, &h.blur_pipe, &h.combine_pipe, &h.composite_pipe}) {
+            if (*p) vkDestroyPipeline(s.device, *p, nullptr);
+            *p = VK_NULL_HANDLE;
+        }
+        for (auto *rp : {&h.hdr_pass, &h.output_pass}) {
+            if (*rp) vkDestroyRenderPass(s.device, *rp, nullptr);
+            *rp = VK_NULL_HANDLE;
+        }
+        for (auto *sh : {&h.vert_shader, &h.extract_shader, &h.blur_shader,
+                          &h.combine_shader, &h.composite_shader}) {
+            if (*sh) vkDestroyShaderModule(s.device, *sh, nullptr);
+            *sh = VK_NULL_HANDLE;
+        }
+        for (auto *pl : {&h.pl_extract, &h.pl_blur, &h.pl_combine, &h.pl_composite}) {
+            if (*pl) vkDestroyPipelineLayout(s.device, *pl, nullptr);
+            *pl = VK_NULL_HANDLE;
+        }
+        for (auto *dsl : {&h.layout1, &h.layout2, &h.layout6}) {
+            if (*dsl) vkDestroyDescriptorSetLayout(s.device, *dsl, nullptr);
+            *dsl = VK_NULL_HANDLE;
+        }
+        if (h.sampler) {
+            vkDestroySampler(s.device, h.sampler, nullptr);
+            h.sampler = VK_NULL_HANDLE;
+        }
+        if (s.descriptors && h.sets[0][0]) {
+            std::array<VkDescriptorSet, kFramesInFlight * 9> flat{};
+            std::size_t idx = 0u;
+            for (const auto &frame_sets : h.sets)
+                for (VkDescriptorSet set : frame_sets) flat[idx++] = set;
+            vkFreeDescriptorSets(s.device, s.descriptors, static_cast<std::uint32_t>(flat.size()), flat.data());
+        }
+    }
+    h.sets = {};
+    h.initialized = false;
+}
+
+bool wait_all_frames(State &s);
+
+void ensure_hdr_post(State &s, std::uint32_t w, std::uint32_t h_px) {
+    auto &h = s.hdr;
+    if (!h.initialized) {
+        const auto make_layout = [&](std::uint32_t count) {
+            std::array<VkDescriptorSetLayoutBinding, 6> bindings{};
+            for (std::uint32_t i = 0u; i < count; ++i)
+                bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                               VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo dsl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            dsl.bindingCount = count;
+            dsl.pBindings = bindings.data();
+            VkDescriptorSetLayout out{};
+            check(vkCreateDescriptorSetLayout(s.device, &dsl, nullptr, &out),
+                  "vkCreateDescriptorSetLayout(hdr)");
+            return out;
+        };
+        h.layout1 = make_layout(1u);
+        h.layout2 = make_layout(2u);
+        h.layout6 = make_layout(6u);
+        const auto make_pl = [&](VkDescriptorSetLayout dsl, std::uint32_t push_bytes) {
+            const VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0u, push_bytes};
+            VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pli.setLayoutCount = 1u;
+            pli.pSetLayouts = &dsl;
+            pli.pushConstantRangeCount = 1u;
+            pli.pPushConstantRanges = &range;
+            VkPipelineLayout out{};
+            check(vkCreatePipelineLayout(s.device, &pli, nullptr, &out), "vkCreatePipelineLayout(hdr)");
+            return out;
+        };
+        h.pl_extract = make_pl(h.layout1, 12u);
+        h.pl_blur = make_pl(h.layout1, 64u);
+        h.pl_combine = make_pl(h.layout6, 4u);
+        h.pl_composite = make_pl(h.layout2, 80u);
+
+        const auto make_pass = [&](VkFormat format) {
+            VkAttachmentDescription att{};
+            att.format = format;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1;
+            sub.pColorAttachments = &ref;
+            std::array<VkSubpassDependency, 2> deps{};
+            deps[0] = {VK_SUBPASS_EXTERNAL, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                       VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0};
+            deps[1] = {0, VK_SUBPASS_EXTERNAL, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                       VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                       VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, 0};
+            VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+            rpi.attachmentCount = 1;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            rpi.dependencyCount = static_cast<std::uint32_t>(deps.size());
+            rpi.pDependencies = deps.data();
+            VkRenderPass out{};
+            check(vkCreateRenderPass(s.device, &rpi, nullptr, &out), "vkCreateRenderPass(hdr)");
+            return out;
+        };
+        h.hdr_pass = make_pass(VK_FORMAT_R16G16B16A16_SFLOAT);
+        h.output_pass = make_pass(kColor);
+
+        const auto make_sh = [&](auto &words) {
+            VkShaderModuleCreateInfo sci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            sci.codeSize = words.size() * sizeof(std::uint32_t);
+            sci.pCode = words.data();
+            VkShaderModule out{};
+            check(vkCreateShaderModule(s.device, &sci, nullptr, &out), "vkCreateShaderModule(hdr)");
+            return out;
+        };
+        h.vert_shader = make_sh(vcs::hdr_shaders::hdr_fullscreen_vert);
+        h.extract_shader = make_sh(vcs::hdr_shaders::hdr_extract_frag);
+        h.blur_shader = make_sh(vcs::hdr_shaders::hdr_blur_frag);
+        h.combine_shader = make_sh(vcs::hdr_shaders::hdr_combine_frag);
+        h.composite_shader = make_sh(vcs::hdr_shaders::hdr_composite_frag);
+
+        const auto make_pipe = [&](VkShaderModule frag, VkPipelineLayout pl, VkRenderPass pass) {
+            const std::array<VkPipelineShaderStageCreateInfo, 2> stages{{
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                 VK_SHADER_STAGE_VERTEX_BIT, h.vert_shader, "main", nullptr},
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+                 VK_SHADER_STAGE_FRAGMENT_BIT, frag, "main", nullptr}}};
+            VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+            VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+            vp.viewportCount = vp.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+            rs.polygonMode = VK_POLYGON_MODE_FILL;
+            rs.cullMode = VK_CULL_MODE_NONE;
+            rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
+            rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+            VkPipelineColorBlendAttachmentState blend{};
+            blend.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                                   VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+            VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+            cb.attachmentCount = 1;
+            cb.pAttachments = &blend;
+            const std::array<VkDynamicState, 2> dyn{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+            dy.dynamicStateCount = static_cast<std::uint32_t>(dyn.size());
+            dy.pDynamicStates = dyn.data();
+            VkGraphicsPipelineCreateInfo pci{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+            pci.stageCount = static_cast<std::uint32_t>(stages.size());
+            pci.pStages = stages.data();
+            pci.pVertexInputState = &vi;
+            pci.pInputAssemblyState = &ia;
+            pci.pViewportState = &vp;
+            pci.pRasterizationState = &rs;
+            pci.pMultisampleState = &ms;
+            pci.pDepthStencilState = &ds;
+            pci.pColorBlendState = &cb;
+            pci.pDynamicState = &dy;
+            pci.layout = pl;
+            pci.renderPass = pass;
+            VkPipeline pipe{};
+            check(vkCreateGraphicsPipelines(s.device, VK_NULL_HANDLE, 1, &pci, nullptr, &pipe),
+                  "vkCreateGraphicsPipelines(hdr)");
+            return pipe;
+        };
+        h.extract_pipe = make_pipe(h.extract_shader, h.pl_extract, h.hdr_pass);
+        h.blur_pipe = make_pipe(h.blur_shader, h.pl_blur, h.hdr_pass);
+        h.combine_pipe = make_pipe(h.combine_shader, h.pl_combine, h.hdr_pass);
+        h.composite_pipe = make_pipe(h.composite_shader, h.pl_composite, h.output_pass);
+
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.maxLod = 1.0f;
+        check(vkCreateSampler(s.device, &si, nullptr, &h.sampler), "vkCreateSampler(hdr)");
+
+        std::array<VkDescriptorSetLayout, kFramesInFlight * 9> layouts{};
+        for (std::size_t f = 0u; f < kFramesInFlight; ++f) {
+            const std::size_t base = f * 9u;
+            for (std::size_t i = 0u; i < 7u; ++i) layouts[base + i] = h.layout1;
+            layouts[base + 7u] = h.layout6;
+            layouts[base + 8u] = h.layout2;
+        }
+        std::array<VkDescriptorSet, kFramesInFlight * 9> flat{};
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = s.descriptors;
+        ai.descriptorSetCount = static_cast<std::uint32_t>(layouts.size());
+        ai.pSetLayouts = layouts.data();
+        check(vkAllocateDescriptorSets(s.device, &ai, flat.data()), "vkAllocateDescriptorSets(hdr)");
+        std::size_t idx = 0u;
+        for (auto &frame_sets : h.sets)
+            for (auto &set : frame_sets) set = flat[idx++];
+        h.initialized = true;
+    }
+
+    if (h.width != w || h.height != h_px) {
+        if (h.width != 0u) (void)wait_all_frames(s);
+        destroy_hdr_targets(s);
+        h.width = w;
+        h.height = h_px;
+        const auto make_fb = [&](const Image &img, VkRenderPass pass) {
+            VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+            fi.renderPass = pass;
+            fi.attachmentCount = 1;
+            fi.pAttachments = &img.view;
+            fi.width = img.width;
+            fi.height = img.height;
+            fi.layers = 1;
+            VkFramebuffer fb{};
+            check(vkCreateFramebuffer(s.device, &fi, nullptr, &fb), "vkCreateFramebuffer(hdr)");
+            return fb;
+        };
+        const std::uint32_t q_w = std::max(1u, w / 4u), q_h = std::max(1u, h_px / 4u);
+        h.extract = create_image(q_w, q_h, 1, false, true, false, VK_FORMAT_R16G16B16A16_SFLOAT);
+        h.combine = create_image(q_w, q_h, 1, false, true, false, VK_FORMAT_R16G16B16A16_SFLOAT);
+        h.output = create_image(w, h_px, 1, false, true, false, kColor);
+        h.extract_fb = make_fb(*h.extract, h.hdr_pass);
+        h.combine_fb = make_fb(*h.combine, h.hdr_pass);
+        h.output_fb = make_fb(*h.output, h.output_pass);
+        for (std::uint32_t oct = 0u; oct < 3u; ++oct) {
+            const std::uint32_t div = 4u << oct;
+            const std::uint32_t ow = std::max(1u, w / div), oh = std::max(1u, h_px / div);
+            h.blur_h[oct] = create_image(ow, oh, 1, false, true, false, VK_FORMAT_R16G16B16A16_SFLOAT);
+            h.blur_v[oct] = create_image(ow, oh, 1, false, true, false, VK_FORMAT_R16G16B16A16_SFLOAT);
+            h.blur_h_fb[oct] = make_fb(*h.blur_h[oct], h.hdr_pass);
+            h.blur_v_fb[oct] = make_fb(*h.blur_v[oct], h.hdr_pass);
+        }
+    }
+}
+
+Image *apply_hdr_postprocess(State &s, Image &scene) {
+    const auto cfg = vcs::hdr_post_configuration();
+    ensure_hdr_post(s, scene.width, scene.height);
+    auto &h = s.hdr;
+    const VkCommandBuffer cmd = active_cmd(s);
+    const auto &sets = h.sets[s.frame_index];
+
+    const auto bind_images = [&](VkDescriptorSet set, std::span<const Image *const> inputs) {
+        std::array<VkDescriptorImageInfo, 6> infos{};
+        std::array<VkWriteDescriptorSet, 6> writes{};
+        for (std::size_t i = 0u; i < inputs.size(); ++i) {
+            infos[i] = {h.sampler, inputs[i]->view, inputs[i]->layout};
+            writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set,
+                         static_cast<std::uint32_t>(i), 0, 1,
+                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &infos[i], nullptr, nullptr};
+        }
+        vkUpdateDescriptorSets(s.device, static_cast<std::uint32_t>(inputs.size()), writes.data(), 0, nullptr);
+    };
+    const auto run_pass = [&](Image &dst, VkFramebuffer fb, VkRenderPass pass,
+                              VkPipeline pipe, VkPipelineLayout pl, VkDescriptorSet set,
+                              const void *push, std::uint32_t push_bytes) {
+        transition(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderPassBeginInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rp.renderPass = pass;
+        rp.framebuffer = fb;
+        rp.renderArea = {{0, 0}, {dst.width, dst.height}};
+        vkCmdBeginRenderPass(cmd, &rp, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        const VkViewport vp{0.0f, 0.0f, float(dst.width), float(dst.height), 0.0f, 1.0f};
+        const VkRect2D sc{{0, 0}, {dst.width, dst.height}};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_bytes, push);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);
+        transition(dst, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    };
+
+    end_pass();
+    transition(scene, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    const std::array<const Image *, 1> scene_in{&scene};
+    bind_images(sets[0], scene_in);
+    const struct { float sensitivity, threshold, saturation; } extract_pc{
+        cfg.bloom_sensitivity, cfg.bloom_threshold, std::min(10.0f, cfg.bloom_saturation * 10.0f)};
+    run_pass(*h.extract, h.extract_fb, h.hdr_pass, h.extract_pipe, h.pl_extract, sets[0],
+             &extract_pc, sizeof(extract_pc));
+
+    const float sigma = std::max(0.25f, cfg.blur_sigma);
+    const auto compute_taps = [&](float dx, float dy) {
+        std::array<std::array<float, 4>, 4> taps{};
+        float total = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            const float k0 = float(2 * i), k1 = float(2 * i + 1);
+            const float w0 = (i == 0 ? 0.5f : std::exp(-(k0 * k0) / (2.0f * sigma * sigma)));
+            const float w1 = std::exp(-(k1 * k1) / (2.0f * sigma * sigma));
+            const float w = w0 + w1;
+            const float centroid = (k0 * w0 + k1 * w1) / std::max(w, 1.0e-6f);
+            taps[i] = {dx * centroid, dy * centroid, w, 0.0f};
+            total += 2.0f * w;
+        }
+        const float inv = 1.0f / std::max(total, 1.0e-6f);
+        for (auto &t : taps) t[2] *= inv;
+        return taps;
+    };
+    const Image *octave_src = h.extract.get();
+    for (std::uint32_t oct = 0u; oct < 3u; ++oct) {
+        const auto h_taps = compute_taps(1.0f / float(h.blur_h[oct]->width), 0.0f);
+        const std::array<const Image *, 1> h_in{octave_src};
+        bind_images(sets[1u + oct * 2u], h_in);
+        run_pass(*h.blur_h[oct], h.blur_h_fb[oct], h.hdr_pass, h.blur_pipe, h.pl_blur,
+                 sets[1u + oct * 2u], h_taps.data(), sizeof(h_taps));
+
+        const auto v_taps = compute_taps(0.0f, 1.0f / float(h.blur_v[oct]->height));
+        const std::array<const Image *, 1> v_in{h.blur_h[oct].get()};
+        bind_images(sets[2u + oct * 2u], v_in);
+        run_pass(*h.blur_v[oct], h.blur_v_fb[oct], h.hdr_pass, h.blur_pipe, h.pl_blur,
+                 sets[2u + oct * 2u], v_taps.data(), sizeof(v_taps));
+        octave_src = h.blur_v[oct].get();
+    }
+
+    const std::array<const Image *, 6> combine_in{
+        h.blur_h[0].get(), h.blur_v[0].get(), h.blur_h[1].get(),
+        h.blur_v[1].get(), h.blur_h[2].get(), h.blur_v[2].get()};
+    bind_images(sets[7], combine_in);
+    const float mix_scale = cfg.bloom_intensity * (10.0f / 6.0f);
+    run_pass(*h.combine, h.combine_fb, h.hdr_pass, h.combine_pipe, h.pl_combine, sets[7],
+             &mix_scale, sizeof(mix_scale));
+
+    struct HdrCompositePush {
+        std::array<float, 4> timothy_curve{};
+        std::array<float, 4> timothy_cross{};
+        std::array<float, 2> screen_size{};
+        float dither_amount{}, bloom_opacity{}, hdr_power{}, exposure_bias{};
+        float gamma_in{}, gamma_out{}, saturate_amount{}, contrast{}, inv_white_point{};
+        std::int32_t tonemap{};
+    } comp_pc{};
+    static_assert(sizeof(comp_pc) == 80);
+    const float a = std::max(0.1f, cfg.contrast);
+    const float hdr_max = 16.0f, mid_in = 0.18f, mid_out = 0.18f;
+    const float max_pow = std::pow(hdr_max, a), mid_pow = std::pow(mid_in, a);
+    const float denom = std::max((max_pow - mid_pow) * mid_out, 1.0e-5f);
+    const float b = (-mid_pow + max_pow * mid_out) / denom;
+    const float c = (max_pow * mid_pow - max_pow * mid_pow * mid_out) / denom;
+    constexpr float cross_sat = 4.0f;
+    comp_pc.timothy_curve = {a, b, c, 0.0f};
+    comp_pc.timothy_cross = {cfg.saturate / cross_sat, cross_sat, 1.0f, 0.0f};
+    comp_pc.screen_size = {float(scene.width), float(scene.height)};
+    comp_pc.dither_amount = cfg.dither_amount;
+    comp_pc.bloom_opacity = cfg.bloom_opacity;
+    comp_pc.hdr_power = cfg.hdr_power;
+    comp_pc.exposure_bias = cfg.exposure_bias;
+    comp_pc.gamma_in = cfg.gamma_in;
+    comp_pc.gamma_out = cfg.gamma_out;
+    comp_pc.saturate_amount = cfg.saturate;
+    comp_pc.contrast = cfg.contrast;
+    comp_pc.inv_white_point = 1.0f / 0.803f;
+    comp_pc.tonemap = cfg.tonemap;
+
+    const std::array<const Image *, 2> comp_in{&scene, h.combine.get()};
+    bind_images(sets[8], comp_in);
+    run_pass(*h.output, h.output_fb, h.output_pass, h.composite_pipe, h.pl_composite, sets[8],
+             &comp_pc, sizeof(comp_pc));
+
+    retain_frame_image(h.output);
+    retain_frame_image(h.combine);
+    retain_frame_image(h.extract);
+    s.bound = {};
+    return h.output.get();
+}
+
 bool extension(const std::vector<VkExtensionProperties> &list, const char *name) {
     return std::any_of(list.begin(), list.end(),
                        [&](auto &p) { return std::strcmp(p.extensionName, name) == 0; });
@@ -1945,6 +3179,19 @@ void create_backend() {
     bool portability = extension(extensions, VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
     if (portability)
         enabled.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+    s.surface_extension_enabled = false;
+#ifdef _WIN32
+    const char *wcopy = std::getenv("PSPRECOMP_VULKAN_WINDOW_COPY");
+    s.window_copy_mode = vcs_configuration().rendering.dx12_window_copy ||
+                         (wcopy && std::strcmp(wcopy, "1") == 0);
+    if (!s.window_copy_mode &&
+        extension(extensions, VK_KHR_SURFACE_EXTENSION_NAME) &&
+        extension(extensions, VK_KHR_WIN32_SURFACE_EXTENSION_NAME)) {
+        enabled.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+        enabled.push_back(VK_KHR_WIN32_SURFACE_EXTENSION_NAME);
+        s.surface_extension_enabled = true;
+    }
+#endif
     s.dlss.sdk = std::make_unique<VulkanDlss>();
     std::vector<std::string> ngx_instance, ngx_device;
     const auto append_required = [&](const std::vector<std::string> &names) {
@@ -2024,12 +3271,13 @@ void create_backend() {
     const auto &selected = selected_adapter->properties;
     if (selected.apiVersion >= VK_API_VERSION_1_1) {
         const char *pool = std::getenv("PSPRECOMP_VULKAN_TEXTURE_MEMORY_POOL");
-        if (!pool && s.performance_tuning) pool = "small";
+        if (!pool && s.performance_tuning) pool = "1";
         if (pool) {
-            if (std::strcmp(pool, "1") == 0) {
+            if (std::strcmp(pool, "1") == 0 || std::strcmp(pool, "reclaim") == 0) {
                 s.texture_memory_pool_max_image_bytes = kTextureMemoryPageBytes / 4u;
+                s.reuse_texture_page_ranges = true;
             } else if (std::strcmp(pool, "small") == 0 || std::strcmp(pool, "small-reclaim") == 0) {
-                // Save the same bounded page budget for batches of small textures.
+                // Optional legacy cap for constrained heaps.
                 s.texture_memory_pool_max_image_bytes = 128u * 1024u;
                 s.reuse_texture_page_ranges = std::strcmp(pool, "small-reclaim") == 0;
             }
@@ -2059,13 +3307,56 @@ void create_backend() {
     }
     s.uniform_alignment =
         std::max<VkDeviceSize>(16, selected.limits.minUniformBufferOffsetAlignment);
+    s.device_limits = selected.limits;
+    s.base_device_name = selected.deviceName;
     if (s.output_width > selected.limits.maxImageDimension2D ||
         s.output_height > selected.limits.maxImageDimension2D)
         throw std::runtime_error("Output resolution exceeds Vulkan device limits");
     vkGetPhysicalDeviceMemoryProperties(s.physical, &s.memory_properties);
     VkFormatProperties color_support{}, depth_support{};
     vkGetPhysicalDeviceFormatProperties(s.physical, kColor, &color_support);
-    vkGetPhysicalDeviceFormatProperties(s.physical, kDepth, &depth_support);
+    s.color_support = color_support;
+    auto choose_depth = [&](VkFormat &out_format, std::uint32_t &out_bits) {
+        const auto supports_depth = [&](VkFormat fmt) {
+            VkFormatProperties props{};
+            vkGetPhysicalDeviceFormatProperties(s.physical, fmt, &props);
+            if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+                return false;
+            if ((s.dlss.requested || s.dlss.fsr_requested || s.temporal.enabled) &&
+                (props.optimalTilingFeatures & (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) !=
+                    (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                     VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+                return false;
+            return true;
+        };
+        if (s.temporal.enabled) {
+            out_bits = 32u;
+            out_format = kDepth;
+            return;
+        }
+        if (s.requested_depth_bits <= 16u && supports_depth(VK_FORMAT_D16_UNORM)) {
+            out_bits = 16u;
+            out_format = VK_FORMAT_D16_UNORM;
+            return;
+        }
+        if (s.requested_depth_bits <= 24u) {
+            if (supports_depth(VK_FORMAT_D24_UNORM_S8_UINT)) {
+                out_bits = 24u;
+                out_format = VK_FORMAT_D24_UNORM_S8_UINT;
+                return;
+            }
+            if (supports_depth(VK_FORMAT_X8_D24_UNORM_PACK32)) {
+                out_bits = 24u;
+                out_format = VK_FORMAT_X8_D24_UNORM_PACK32;
+                return;
+            }
+        }
+        out_bits = 32u;
+        out_format = kDepth;
+    };
+    choose_depth(s.depth_format, s.depth_bits);
+    vkGetPhysicalDeviceFormatProperties(s.physical, s.depth_format, &depth_support);
     if (!(color_support.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) ||
         !(depth_support.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
         throw std::runtime_error("Required Vulkan color/depth formats are unsupported");
@@ -2079,6 +3370,13 @@ void create_backend() {
     enabled.clear();
     if (extension(extensions, "VK_KHR_portability_subset"))
         enabled.push_back("VK_KHR_portability_subset");
+    s.swapchain_extension_enabled = false;
+#ifdef _WIN32
+    if (s.surface_extension_enabled && extension(extensions, VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+        enabled.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+        s.swapchain_extension_enabled = true;
+    }
+#endif
     float priority = 1;
     VkDeviceQueueCreateInfo qi{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qi.queueFamilyIndex = s.queue_family;
@@ -2103,9 +3401,11 @@ void create_backend() {
         s.dlss.sdk->extensions(s.instance, s.physical, ngx_device) && append_required(ngx_device);
     const bool fsr_device_ready = VCS_HAS_FSR_SDK && app.apiVersion >= VK_API_VERSION_1_2 &&
         selected.apiVersion >= VK_API_VERSION_1_2 && temporal_device;
+    s.ngx_device_ready = ngx_device_ready;
+    s.fsr_device_ready = fsr_device_ready;
 #if VCS_HAS_FSR_SDK
     VkPhysicalDeviceVulkan12Features enabled12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    if (fsr_device_ready && s.dlss.fsr_requested) {
+    if (fsr_device_ready) {
         VkPhysicalDeviceVulkan12Features available12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
         VkPhysicalDeviceFeatures2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &available12};
         vkGetPhysicalDeviceFeatures2(s.physical, &queried);
@@ -2130,9 +3430,10 @@ void create_backend() {
         (color_support.optimalTilingFeatures & generation_color) == generation_color;
 #endif
     features.shaderStorageImageExtendedFormats = ngx_device_ready || s.report.frame_generation_available ||
-        (fsr_device_ready && s.dlss.fsr_requested);
-    features.samplerAnisotropy = available.samplerAnisotropy && s.anisotropy > 1.0f;
-    s.anisotropy = features.samplerAnisotropy
+        fsr_device_ready;
+    s.sampler_anisotropy_available = available.samplerAnisotropy;
+    features.samplerAnisotropy = available.samplerAnisotropy;
+    s.anisotropy = available.samplerAnisotropy && s.anisotropy > 1.0f
         ? std::clamp(s.anisotropy, 1.0f, selected.limits.maxSamplerAnisotropy) : 1.0f;
     di.pEnabledFeatures = &features;
     di.queueCreateInfoCount = 1;
@@ -2157,19 +3458,24 @@ void create_backend() {
     if (s.dlss.requested)
         std::cerr << "[DLSS] capability instance=" << ngx_instance_ready << " device=" << ngx_device_ready
                   << " NGX=" << s.report.dlss_available << '\n';
+    s.texture_memory_pages.assign(kMaxTextureMemoryPages, {});
     s.report.device_created = true;
     s.report.graphics_queue_family = s.queue_family;
-    VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-    pi.queueFamilyIndex = s.queue_family;
-    pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-    check(vkCreateCommandPool(s.device, &pi, nullptr, &s.commands), "vkCreateCommandPool");
-    VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-    ca.commandPool = s.commands;
-    ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    ca.commandBufferCount = 1;
-    check(vkAllocateCommandBuffers(s.device, &ca, &s.command), "vkAllocateCommandBuffers");
-    VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    check(vkCreateFence(s.device, &fi, nullptr, &s.fence), "vkCreateFence");
+    for (auto &slot : s.frames) {
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = s.queue_family;
+        pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        check(vkCreateCommandPool(s.device, &pi, nullptr, &slot.commands), "vkCreateCommandPool");
+        VkCommandBufferAllocateInfo ca{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ca.commandPool = slot.commands;
+        ca.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ca.commandBufferCount = 1;
+        check(vkAllocateCommandBuffers(s.device, &ca, &slot.command), "vkAllocateCommandBuffers");
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(vkCreateFence(s.device, &fi, nullptr, &slot.fence), "vkCreateFence");
+        VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        check(vkCreateSemaphore(s.device, &sci, nullptr, &slot.image_available), "vkCreateSemaphore(image_available)");
+    }
     if (const char *timing = std::getenv("PSPRECOMP_GPU_TIMING_DIAG"); timing && *timing && std::strcmp(timing, "0") != 0) {
         s.timing_diagnostic = true;
 #ifdef _WIN32
@@ -2188,12 +3494,13 @@ void create_backend() {
             std::fprintf(stderr, "[gpu-execution] unavailable\n");
         }
     }
-    std::array<VkDescriptorPoolSize, 4> sizes{{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65545},
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
+    std::array<VkDescriptorPoolSize, 4> sizes{{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 65650},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2u * kFramesInFlight + 3u * kFramesInFlight},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFramesInFlight},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 7}}};
     VkDescriptorPoolCreateInfo dp{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    dp.maxSets = 65543;
+    dp.maxSets = 65543u + 18u * kFramesInFlight;
     dp.poolSizeCount = sizes.size();
     dp.pPoolSizes = sizes.data();
     check(vkCreateDescriptorPool(s.device, &dp, nullptr, &s.descriptors), "vkCreateDescriptorPool");
@@ -2221,11 +3528,14 @@ void create_backend() {
     pli.pSetLayouts = layouts.data();
     check(vkCreatePipelineLayout(s.device, &pli, nullptr, &s.pipeline_layout),
           "vkCreatePipelineLayout");
-    create_buffer(s.arena, kArenaBytes,
-                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-    s.max_raw_bytes=selected.limits.maxStorageBufferRange;
-    create_buffer(s.raw_buffer,std::min<VkDeviceSize>(1024*1024,s.max_raw_bytes),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    s.max_raw_bytes = selected.limits.maxStorageBufferRange;
+    for (auto &slot : s.frames) {
+        create_buffer(slot.arena, kArenaBytes,
+                      VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        create_buffer(slot.raw_buffer, std::min<VkDeviceSize>(1024 * 1024, s.max_raw_bytes),
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    }
     // CPU reads need cached memory. RADV's first coherent host-visible type
     // can be write-combined: reading a 1280x725 frame from it takes ~31 ms on
     // Deck. Keep coherence (and the existing fence/barrier synchronization),
@@ -2256,27 +3566,218 @@ void create_backend() {
             s.report.frame_generation_available = false;
         }
     }
-    VkDescriptorSetAllocateInfo ua{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    ua.descriptorPool = s.descriptors;
-    ua.descriptorSetCount = 1;
-    ua.pSetLayouts = &s.uniform_layout;
-    check(vkAllocateDescriptorSets(s.device, &ua, &s.uniform_set),
-          "vkAllocateDescriptorSets(uniform)");
-    VkDescriptorBufferInfo bi{s.arena.buffer, 0, sizeof(Uniform)};
-    VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    wr.dstSet = s.uniform_set;
-    wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-    wr.descriptorCount = 1;
-    wr.pBufferInfo = &bi;
-    vkUpdateDescriptorSets(s.device, 1, &wr, 0, nullptr);
-    ua.pSetLayouts=&s.model_layout;
-    check(vkAllocateDescriptorSets(s.device,&ua,&s.model_set),"vkAllocateDescriptorSets(model)");
-    update_model_descriptors();
+    for (auto &slot : s.frames) {
+        VkDescriptorSetAllocateInfo ua{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ua.descriptorPool = s.descriptors;
+        ua.descriptorSetCount = 1;
+        ua.pSetLayouts = &s.uniform_layout;
+        check(vkAllocateDescriptorSets(s.device, &ua, &slot.uniform_set),
+              "vkAllocateDescriptorSets(uniform)");
+        VkDescriptorBufferInfo bi{slot.arena.buffer, 0, sizeof(Uniform)};
+        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        wr.dstSet = slot.uniform_set;
+        wr.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        wr.descriptorCount = 1;
+        wr.pBufferInfo = &bi;
+        vkUpdateDescriptorSets(s.device, 1, &wr, 0, nullptr);
+        ua.pSetLayouts = &s.model_layout;
+        check(vkAllocateDescriptorSets(s.device, &ua, &slot.model_set), "vkAllocateDescriptorSets(model)");
+        update_model_descriptors(slot);
+    }
+    const auto select_sample_count = [&]() {
+        if (s.temporal.enabled || s.dlss.active) {
+            s.msaa_samples = 1u;
+            return VK_SAMPLE_COUNT_1_BIT;
+        }
+        const auto supported = selected.limits.framebufferColorSampleCounts &
+                               selected.limits.framebufferDepthSampleCounts;
+        const std::uint32_t requested = std::clamp(s.requested_msaa, 1u, 16u);
+        for (std::uint32_t samples : {16u, 8u, 4u, 2u, 1u}) {
+            if (samples <= requested && (supported & samples) != 0u) {
+                s.msaa_samples = samples;
+                return static_cast<VkSampleCountFlagBits>(samples);
+            }
+        }
+        s.msaa_samples = 1u;
+        return VK_SAMPLE_COUNT_1_BIT;
+    };
+    s.sample_count = select_sample_count();
+    s.report.vulkan_msaa_samples = s.msaa_samples;
+    s.report.vulkan_depth_bits = s.depth_bits;
+    const auto create_ge_render_pass = [&](VkSampleCountFlagBits samples) {
+        std::array<VkAttachmentDescription, 2> attachments{};
+        attachments[0].format = kColor;
+        attachments[1].format = s.depth_format;
+        for (auto &a : attachments) {
+            a.samples = samples;
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        }
+        attachments[0].initialLayout = attachments[0].finalLayout =
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        attachments[1].initialLayout = attachments[1].finalLayout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference color{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+            depth{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &color;
+        sub.pDepthStencilAttachment = &depth;
+        std::array<VkSubpassDependency, 2> deps{};
+        deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        deps[0].dstSubpass = 0;
+        deps[0].srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                               VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                               VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+        deps[0].srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        deps[0].dstAccessMask =
+            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        deps[1].srcSubpass = 0;
+        deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        deps[1].srcStageMask = deps[0].dstStageMask;
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        deps[1].srcAccessMask = deps[0].dstAccessMask;
+        deps[1].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        VkRenderPassCreateInfo ri{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+        ri.attachmentCount = 2;
+        ri.pAttachments = attachments.data();
+        ri.subpassCount = 1;
+        ri.pSubpasses = &sub;
+        ri.dependencyCount = deps.size();
+        deps[1].dependencyFlags = 0;
+        ri.pDependencies = deps.data();
+        VkRenderPass pass{};
+        check(vkCreateRenderPass(s.device, &ri, nullptr, &pass), "vkCreateRenderPass");
+        return pass;
+    };
+    s.render_pass = create_ge_render_pass(s.sample_count);
+    if (s.sample_count != VK_SAMPLE_COUNT_1_BIT)
+        s.single_render_pass = create_ge_render_pass(VK_SAMPLE_COUNT_1_BIT);
+    auto shader = [&](const std::uint32_t *code, std::size_t bytes, VkShaderModule &out) {
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = bytes;
+        ci.pCode = code;
+        check(vkCreateShaderModule(s.device, &ci, nullptr, &out), "vkCreateShaderModule");
+    };
+    shader(psp_ge_vert_spv, sizeof(psp_ge_vert_spv), s.vertex_shader);
+    if (s.packed_supported)
+        shader(psp_ge_packed_vert_spv, sizeof(psp_ge_packed_vert_spv), s.packed_vertex_shader);
+    shader(psp_ge_model_vert_spv, sizeof(psp_ge_model_vert_spv), s.model_vertex_shader);
+    shader(psp_ge_frag_spv, sizeof(psp_ge_frag_spv), s.fragment_shader);
+    begin_commands();
+    s.white = create_image(1, 1);
+    std::array<std::byte, 4> white{std::byte{255}, std::byte{255}, std::byte{255}, std::byte{255}};
+    upload(*s.white, white);
+    if (vcs_configuration().volumetric_clouds.enabled) {
+        try {
+            create_clouds(s);
+        } catch (const std::exception &e) {
+            std::cerr << "[CloudWorks] disabled: " << e.what() << '\n';
+            destroy_clouds(s);
+        }
+    }
+    submit(Submission::Setup);
+    s.report.loader_opened = s.report.transfer_buffer_created = s.report.transfer_memory_mapped =
+        s.report.command_pool_created = s.report.shader_modules_created = true;
+    s.report.offscreen_width = s.width;
+    s.report.offscreen_height = s.height;
+    s.report.presentation_width = s.output_width;
+    s.report.presentation_height = s.output_height;
+    s.report.upload_capacity_bytes = kArenaBytes;
+    s.report.active = GeGpuBackendKind::Vulkan;
+    s.dlss.world_canvas_width = s.width;
+    s.dlss.world_canvas_height = s.height;
+    s.dlss.composed_canvas_width = s.output_width;
+    s.dlss.composed_canvas_height = s.output_height;
+    if (s.dlss.active && s.output_width > 0u && s.output_height > 0u) {
+        const float ratio = float(s.output_width) / float(std::max(1u, s.width));
+        const auto dims = dx12_upscale_dimensions(s.output_width, s.output_height, ratio, 480u, 272u);
+        s.dlss.world_canvas_width = dims.world_canvas_width;
+        s.dlss.world_canvas_height = dims.world_canvas_height;
+        s.dlss.composed_canvas_width = dims.composed_canvas_width;
+        s.dlss.composed_canvas_height = dims.composed_canvas_height;
+    }
+    s.enabled = true;
+    s.report.message = s.base_device_name + "; Vulkan GPU GE, final-frame readback to SDL";
+    if (s.fxaa) s.report.message += "; FXAA";
+    if (s.dlss.fsr) s.report.message += std::string("; AMD FSR ") + s.dlss.fsr->version();
+    else if (s.dlss.active) s.report.message += "; NVIDIA DLSS Super Resolution";
+    else if (s.fsr) s.report.message += "; AMD FSR 1";
+    if (s.generation.active) s.report.message += "; Vulkan frame generation 2x";
+    if (s.msaa_samples > 1u) s.report.message += "; MSAA " + std::to_string(s.msaa_samples) + "x";
+    if (s.depth_bits != 32u) s.report.message += "; Depth " + std::to_string(s.depth_bits) + "-bit";
+    if (s.clouds.available) s.report.message += "; Volumetric clouds (CloudWorks)";
+}
+
+void choose_depth_format_for(State &s, VkFormat &out_format, std::uint32_t &out_bits) {
+    const auto supports_depth = [&](VkFormat fmt) {
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(s.physical, fmt, &props);
+        if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))
+            return false;
+        if ((s.dlss.requested || s.dlss.fsr_requested || s.temporal.enabled) &&
+            (props.optimalTilingFeatures & (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) !=
+                (VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+            return false;
+        return true;
+    };
+    if (s.temporal.enabled) {
+        out_bits = 32u;
+        out_format = kDepth;
+        return;
+    }
+    if (s.requested_depth_bits <= 16u && supports_depth(VK_FORMAT_D16_UNORM)) {
+        out_bits = 16u;
+        out_format = VK_FORMAT_D16_UNORM;
+        return;
+    }
+    if (s.requested_depth_bits <= 24u) {
+        if (supports_depth(VK_FORMAT_D24_UNORM_S8_UINT)) {
+            out_bits = 24u;
+            out_format = VK_FORMAT_D24_UNORM_S8_UINT;
+            return;
+        }
+        if (supports_depth(VK_FORMAT_X8_D24_UNORM_PACK32)) {
+            out_bits = 24u;
+            out_format = VK_FORMAT_X8_D24_UNORM_PACK32;
+            return;
+        }
+    }
+    out_bits = 32u;
+    out_format = kDepth;
+}
+
+VkSampleCountFlagBits select_sample_count_for(const State &s, std::uint32_t &out_msaa) noexcept {
+    if (s.temporal.enabled || s.dlss.active) {
+        out_msaa = 1u;
+        return VK_SAMPLE_COUNT_1_BIT;
+    }
+    const auto supported = s.device_limits.framebufferColorSampleCounts &
+                           s.device_limits.framebufferDepthSampleCounts;
+    const std::uint32_t requested = std::clamp(s.requested_msaa, 1u, 16u);
+    for (std::uint32_t samples : {16u, 8u, 4u, 2u, 1u}) {
+        if (samples <= requested && (supported & samples) != 0u) {
+            out_msaa = samples;
+            return static_cast<VkSampleCountFlagBits>(samples);
+        }
+    }
+    out_msaa = 1u;
+    return VK_SAMPLE_COUNT_1_BIT;
+}
+
+VkRenderPass create_ge_render_pass(const State &s, VkSampleCountFlagBits samples) {
     std::array<VkAttachmentDescription, 2> attachments{};
     attachments[0].format = kColor;
-    attachments[1].format = kDepth;
+    attachments[1].format = s.depth_format;
     for (auto &a : attachments) {
-        a.samples = VK_SAMPLE_COUNT_1_BIT;
+        a.samples = samples;
         a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -2317,67 +3818,338 @@ void create_backend() {
     ri.pSubpasses = &sub;
     ri.dependencyCount = deps.size();
     ri.pDependencies = deps.data();
-    check(vkCreateRenderPass(s.device, &ri, nullptr, &s.render_pass), "vkCreateRenderPass");
-    auto shader = [&](const std::uint32_t *code, std::size_t bytes, VkShaderModule &out) {
-        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        ci.codeSize = bytes;
-        ci.pCode = code;
-        check(vkCreateShaderModule(s.device, &ci, nullptr, &out), "vkCreateShaderModule");
-    };
-    shader(psp_ge_vert_spv, sizeof(psp_ge_vert_spv), s.vertex_shader);
-    if (s.packed_supported)
-        shader(psp_ge_packed_vert_spv, sizeof(psp_ge_packed_vert_spv), s.packed_vertex_shader);
-    shader(psp_ge_model_vert_spv, sizeof(psp_ge_model_vert_spv), s.model_vertex_shader);
-    shader(psp_ge_frag_spv, sizeof(psp_ge_frag_spv), s.fragment_shader);
-    begin_commands();
-    s.white = create_image(1, 1);
-    std::array<std::byte, 4> white{std::byte{255}, std::byte{255}, std::byte{255}, std::byte{255}};
-    upload(*s.white, white);
-    submit(Submission::Setup);
-    s.report.message =
-        std::string(selected.deviceName) + "; Vulkan GPU GE, final-frame readback to SDL";
-    s.report.loader_opened = s.report.transfer_buffer_created = s.report.transfer_memory_mapped =
-        s.report.command_pool_created = s.report.shader_modules_created = true;
-    s.report.offscreen_width = s.width;
-    s.report.offscreen_height = s.height;
-    s.report.presentation_width = s.output_width;
-    s.report.presentation_height = s.output_height;
-    if (s.fxaa) s.report.message += "; FXAA";
-    if (s.dlss.fsr) s.report.message += std::string("; AMD FSR ") + s.dlss.fsr->version();
-    else if (s.dlss.active) s.report.message += "; NVIDIA DLSS Super Resolution";
-    else if (s.fsr) s.report.message += "; AMD FSR 1";
-    if (s.generation.active) s.report.message += "; Vulkan frame generation 2x";
-    s.report.upload_capacity_bytes = kArenaBytes;
-    s.report.active = GeGpuBackendKind::Vulkan;
-    s.enabled = true;
+    VkRenderPass pass{};
+    check(vkCreateRenderPass(s.device, &ri, nullptr, &pass), "vkCreateRenderPass");
+    return pass;
 }
-void destroy_backend() {
+
+std::string build_backend_status_message(const State &s) {
+    std::string message = s.base_device_name +
+        (s.swapchain != VK_NULL_HANDLE ? "; Vulkan GPU GE, direct swapchain"
+                                       : "; Vulkan GPU GE, final-frame readback to SDL");
+    if (s.fxaa) message += "; FXAA";
+    if (s.dlss.fsr) message += std::string("; AMD FSR ") + s.dlss.fsr->version();
+    else if (s.dlss.active) message += "; NVIDIA DLSS Super Resolution";
+    else if (s.fsr) message += "; AMD FSR 1";
+    if (s.generation.active) message += "; Vulkan frame generation 2x";
+    if (s.msaa_samples > 1u) message += "; MSAA " + std::to_string(s.msaa_samples) + "x";
+    if (s.depth_bits != 32u) message += "; Depth " + std::to_string(s.depth_bits) + "-bit";
+    if (s.clouds.available) message += "; Volumetric clouds (CloudWorks)";
+    return message;
+}
+
+void destroy_vulkan_swapchain(State &s, bool destroy_surface) noexcept {
+    if (s.device) {
+        for (auto sem : s.present_finished)
+            if (sem) vkDestroySemaphore(s.device, sem, nullptr);
+        if (s.swapchain) {
+            vkDestroySwapchainKHR(s.device, s.swapchain, nullptr);
+            s.swapchain = VK_NULL_HANDLE;
+        }
+    }
+    s.present_finished.clear();
+    s.swapchain_images.clear();
+    s.swapchain_layouts.clear();
+    s.swapchain_extent = {};
+    s.swapchain_format = VK_FORMAT_UNDEFINED;
+    s.swapchain_needs_recreate = false;
+    if (destroy_surface && s.surface && s.instance) {
+        vkDestroySurfaceKHR(s.instance, s.surface, nullptr);
+        s.surface = VK_NULL_HANDLE;
+    }
+}
+
+bool create_vulkan_swapchain(State &s) {
+#ifdef _WIN32
+    if (!s.device || !s.physical || !s.instance || !s.native_window ||
+        !s.swapchain_extension_enabled || s.window_copy_mode)
+        return false;
+    HWND hwnd = static_cast<HWND>(s.native_window);
+    if (!IsWindow(hwnd)) return false;
+    RECT client{};
+    if (!GetClientRect(hwnd, &client)) return false;
+    const std::uint32_t win_w = static_cast<std::uint32_t>(std::max<LONG>(0, client.right - client.left));
+    const std::uint32_t win_h = static_cast<std::uint32_t>(std::max<LONG>(0, client.bottom - client.top));
+    if (win_w == 0u || win_h == 0u) return false;
+
+    if (!s.surface) {
+        VkWin32SurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
+        sci.hinstance = GetModuleHandleW(nullptr);
+        sci.hwnd = hwnd;
+        if (vkCreateWin32SurfaceKHR(s.instance, &sci, nullptr, &s.surface) != VK_SUCCESS)
+            return false;
+        VkBool32 supported = VK_FALSE;
+        if (vkGetPhysicalDeviceSurfaceSupportKHR(s.physical, s.queue_family, s.surface, &supported) != VK_SUCCESS ||
+            !supported) {
+            vkDestroySurfaceKHR(s.instance, s.surface, nullptr);
+            s.surface = VK_NULL_HANDLE;
+            return false;
+        }
+    }
+
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s.physical, s.surface, &caps) != VK_SUCCESS ||
+        !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        return false;
+
+    VkExtent2D extent = caps.currentExtent;
+    if (extent.width == std::numeric_limits<std::uint32_t>::max()) {
+        extent.width = std::clamp(win_w, caps.minImageExtent.width, caps.maxImageExtent.width);
+        extent.height = std::clamp(win_h, caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+    if (extent.width == 0u || extent.height == 0u) return false;
+
+    std::uint32_t format_count{};
+    vkGetPhysicalDeviceSurfaceFormatsKHR(s.physical, s.surface, &format_count, nullptr);
+    if (format_count == 0u) return false;
+    std::vector<VkSurfaceFormatKHR> formats(format_count);
+    vkGetPhysicalDeviceSurfaceFormatsKHR(s.physical, s.surface, &format_count, formats.data());
+    VkSurfaceFormatKHR chosen = formats.front();
+    for (const auto &candidate : formats) {
+        if ((candidate.format == VK_FORMAT_B8G8R8A8_UNORM || candidate.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+            candidate.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+            chosen = candidate;
+            break;
+        }
+    }
+
+    std::uint32_t mode_count{};
+    vkGetPhysicalDeviceSurfacePresentModesKHR(s.physical, s.surface, &mode_count, nullptr);
+    std::vector<VkPresentModeKHR> modes(mode_count);
+    if (mode_count)
+        vkGetPhysicalDeviceSurfacePresentModesKHR(s.physical, s.surface, &mode_count, modes.data());
+    const bool allow_tearing = vcs_configuration().timing.frame_rate == 0u ||
+                               vcs_configuration().timing.frame_rate > 60u;
+    VkPresentModeKHR present_mode = VK_PRESENT_MODE_FIFO_KHR;
+    if (allow_tearing) {
+        for (const auto wanted : {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR}) {
+            if (std::find(modes.begin(), modes.end(), wanted) != modes.end()) {
+                present_mode = wanted;
+                break;
+            }
+        }
+    }
+
+    std::uint32_t image_count = std::max(caps.minImageCount, 2u);
+    if (caps.maxImageCount > 0u)
+        image_count = std::min(image_count, caps.maxImageCount);
+
+    VkSwapchainKHR old_swapchain = s.swapchain;
+    VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    ci.surface = s.surface;
+    ci.minImageCount = image_count;
+    ci.imageFormat = chosen.format;
+    ci.imageColorSpace = chosen.colorSpace;
+    ci.imageExtent = extent;
+    ci.imageArrayLayers = 1;
+    ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.preTransform = caps.currentTransform;
+    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    ci.presentMode = present_mode;
+    ci.clipped = VK_TRUE;
+    ci.oldSwapchain = old_swapchain;
+
+    VkSwapchainKHR next_swapchain{};
+    const auto created = vkCreateSwapchainKHR(s.device, &ci, nullptr, &next_swapchain);
+    if (created != VK_SUCCESS) return false;
+
+    for (auto sem : s.present_finished)
+        if (sem) vkDestroySemaphore(s.device, sem, nullptr);
+    s.present_finished.clear();
+    if (old_swapchain) vkDestroySwapchainKHR(s.device, old_swapchain, nullptr);
+    s.swapchain = next_swapchain;
+    s.swapchain_extent = extent;
+    s.swapchain_format = chosen.format;
+    s.swapchain_needs_recreate = false;
+
+    std::uint32_t actual_images{};
+    vkGetSwapchainImagesKHR(s.device, s.swapchain, &actual_images, nullptr);
+    s.swapchain_images.resize(actual_images);
+    vkGetSwapchainImagesKHR(s.device, s.swapchain, &actual_images, s.swapchain_images.data());
+    s.swapchain_layouts.assign(actual_images, VK_IMAGE_LAYOUT_UNDEFINED);
+    s.present_finished.resize(actual_images);
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (auto &sem : s.present_finished)
+        check(vkCreateSemaphore(s.device, &sci, nullptr, &sem), "vkCreateSemaphore(present_finished)");
+    return true;
+#else
+    (void)s;
+    return false;
+#endif
+}
+
+void warm_texture_reserve(State &s) {
+    if (s.warm_reserve_done) return;
+    s.warm_reserve_done = true;
+    const char *env = std::getenv("PSPRECOMP_VULKAN_TEXTURE_RESERVE");
+    if (env && std::strcmp(env, "0") == 0) return;
+    const bool force = env && std::strcmp(env, "1") == 0;
+    if (!force && !s.performance_tuning) return;
+    const auto cache_mb = static_cast<std::uint32_t>(s.texture_cache_bytes / (1024u * 1024u));
+    if (cache_mb < 128u) return;
+    std::size_t available_mb = cache_mb;
+#ifdef _WIN32
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (s.memory_adapter && SUCCEEDED(s.memory_adapter->QueryVideoMemoryInfo(
+            s.memory_node_index, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+        available_mb = static_cast<std::size_t>(info.Budget >> 20);
+    } else {
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        if (GlobalMemoryStatusEx(&memory))
+            available_mb = static_cast<std::size_t>(memory.ullAvailPhys >> 20);
+    }
+#endif
+    const std::size_t pages = ge_reserve_pages(
+        cache_mb, s.texture_cache_entries, s.texture_memory_pages.size(), available_mb);
+    if (pages == 0u) {
+        if (force)
+            std::cerr << "[Vulkan reserve] skipped cache_mb=" << cache_mb
+                      << " entries=" << s.texture_cache_entries
+                      << " max_pages=" << s.texture_memory_pages.size()
+                      << " available_mb=" << available_mb << '\n';
+        return;
+    }
+    const bool city_reserve = pages >= kGeCityReservePages;
+    const VkDeviceSize budget_bytes = VkDeviceSize(pages) * kTextureMemoryPageBytes;
+    VkDeviceSize allocated = 0u;
+    for (std::size_t shape_index = 0; shape_index < kGeReserveShapes.size(); ++shape_index) {
+        const auto &shape = kGeReserveShapes[shape_index];
+        const std::size_t target_count = city_reserve ? shape.city_count : shape.count;
+        for (std::size_t n = 0; n < target_count; ++n) {
+            if (allocated >= budget_bytes) break;
+            try {
+                auto image = create_image(shape.side, shape.side, shape.levels,
+                                          false, false, false, VK_FORMAT_UNDEFINED, true);
+                image->cache_references = 0;
+                allocated += image->allocated_bytes;
+                s.reserved_textures[shape_index].push_back(std::move(image));
+                ++s.report.vulkan_reserved_texture_images;
+            } catch (const std::exception &ex) {
+                std::cerr << "[Vulkan reserve] stop at shape=" << shape.side
+                          << " levels=" << shape.levels << ": " << ex.what() << '\n';
+                return;
+            }
+        }
+        if (allocated >= budget_bytes) break;
+    }
+    std::cerr << "[Vulkan reserve] pages=" << pages
+              << " allocated_bytes=" << allocated
+              << " images=" << s.report.vulkan_reserved_texture_images << '\n';
+}
+
+std::shared_ptr<Image> take_reserved_texture(State &s, std::uint32_t width, std::uint32_t height,
+                                             unsigned levels) noexcept {
+    const auto index = ge_reserve_index(width, height, levels);
+    if (index >= kGeReserveShapes.size()) return {};
+    auto &bucket = s.reserved_textures[index];
+    if (bucket.empty()) {
+        if (s.report.vulkan_reserved_texture_images != 0u)
+            ++s.report.vulkan_reserved_texture_misses;
+        return {};
+    }
+    auto image = std::move(bucket.back());
+    bucket.pop_back();
+    image->retired = false;
+    image->retained_epoch = 0;
+    image->pending_replacement = 0;
+    image->cache_references = 0;
+    ++s.report.vulkan_reserved_texture_hits;
+    return image;
+}
+
+bool complete_frame_slot(State &s, FrameSlot &slot, bool wait_fence = true) {
+    if (!slot.submitted) return false;
+    const auto waiting = std::chrono::steady_clock::now();
+    if (wait_fence)
+        check(vkWaitForFences(s.device, 1, &slot.fence, VK_TRUE, 10'000'000'000ull), "vkWaitForFences");
+    else if (vkGetFenceStatus(s.device, slot.fence) != VK_SUCCESS)
+        return false;
+    const auto completed = std::chrono::steady_clock::now();
+    s.wait_ms += std::chrono::duration<double, std::milli>(completed - waiting).count();
+    if (s.timing_diagnostic && wait_fence) {
+        ++s.report.perf_wait_for_frame_calls;
+        s.report.perf_wait_for_frame_ns +=
+            std::chrono::duration_cast<std::chrono::nanoseconds>(completed - waiting).count();
+        s.report.perf_wait_for_frame_source_vblank = slot.vblank;
+    }
+    slot.submitted = false;
+    s.execution_vblank = slot.execution_vblank;
+    report_temporal_scene();
+    const bool ready = slot.pending_frame;
+    if (ready) {
+        publish_frame_readback(s, slot.readback_slot);
+        complete_midpoint(s, slot.vblank);
+        s.readback_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - completed).count();
+        s.owned = slot.display;
+        s.report.presented_framebuffer_target = slot.display;
+        s.report.game_frame_vblank = slot.vblank;
+    }
+    slot.pending_frame = false;
+    const auto release_started = s.timing_diagnostic ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    slot.inflight_images.clear();
+    if (s.timing_diagnostic)
+        s.report.perf_vulkan_inflight_release_ns +=
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - release_started).count();
+    report_gpu_execution(s);
+    return ready;
+}
+
+bool wait_all_frames(State &s) {
+    bool ready = false;
+    for (std::size_t offset = 1u; offset <= kFramesInFlight; ++offset) {
+        auto &slot = s.frames[(s.frame_index + offset) % kFramesInFlight];
+        ready |= complete_frame_slot(s, slot, true);
+    }
+    return ready;
+}
+
+void destroy_backend(bool process_exiting = false) {
     auto &s = state();
     if (s.device) {
-        if (vkDeviceWaitIdle(s.device) == VK_SUCCESS) report_gpu_execution(s);
+        if (vkDeviceWaitIdle(s.device) == VK_SUCCESS) {
+            for (std::size_t offset = 1u; offset <= kFramesInFlight; ++offset) {
+                auto &slot = s.frames[(s.frame_index + offset) % kFramesInFlight];
+                if (slot.submitted) {
+                    s.execution_vblank = slot.execution_vblank;
+                    report_gpu_execution(s);
+                    slot.submitted = false;
+                }
+            }
+        }
         s.targets.clear();
         s.textures.clear();
         s.texture_lookups={};
         s.shared_images.clear();
         s.shared_replacements.clear();
-        s.inflight_images.clear();
+        for (auto &slot : s.frames) slot.inflight_images.clear();
+        for (auto &bucket : s.reserved_textures) bucket.clear();
         drain_retired_textures(s, s.report.vulkan_retired_texture_count);
         s.white.reset();
         s.post_aa.reset();
         s.post_upscaled.reset();
         s.post_sharpened.reset();
+        destroy_hdr_post(s);
+        destroy_clouds(s);
         destroy_frame_generation(s);
         s.temporal.color.reset();
         s.temporal.depth.reset();
         destroy_buffer(s.temporal.probe);
         auto &dlss = s.dlss;
-        dlss.sdk.reset();
+        if (dlss.sdk) {
+            if (process_exiting) dlss.sdk->shutdown(true);
+            dlss.sdk.reset();
+        }
         dlss.fsr.reset();
         dlss.scene.reset();
         dlss.compositions.clear();
         dlss.history = {};
         dlss.motion.reset();
         dlss.bias.reset();
+        dlss.crop_color.reset();
+        dlss.crop_depth.reset();
+        dlss.upscale_color.reset();
         if (dlss.pipeline) vkDestroyPipeline(s.device, dlss.pipeline, nullptr);
         if (dlss.pipeline_layout) vkDestroyPipelineLayout(s.device, dlss.pipeline_layout, nullptr);
         if (dlss.layout) vkDestroyDescriptorSetLayout(s.device, dlss.layout, nullptr);
@@ -2406,19 +4178,30 @@ void destroy_backend() {
         if (s.uniform_layout)
             vkDestroyDescriptorSetLayout(s.device, s.uniform_layout, nullptr);
         if(s.model_layout) vkDestroyDescriptorSetLayout(s.device,s.model_layout,nullptr);
-        destroy_buffer(s.raw_buffer);
+        if (s.single_render_pass)
+            vkDestroyRenderPass(s.device, s.single_render_pass, nullptr);
         if (s.render_pass)
             vkDestroyRenderPass(s.device, s.render_pass, nullptr);
-        destroy_buffer(s.arena);
         for (auto &buffer : s.readback) destroy_buffer(buffer);
         if (s.execution_queries)
             vkDestroyQueryPool(s.device, s.execution_queries, nullptr);
-        if (s.fence)
-            vkDestroyFence(s.device, s.fence, nullptr);
-        if (s.commands)
-            vkDestroyCommandPool(s.device, s.commands, nullptr);
-        s.texture_memory_pages = {};
+        destroy_vulkan_swapchain(s, false);
+        for (auto &slot : s.frames) {
+            destroy_buffer(slot.raw_buffer);
+            destroy_buffer(slot.arena);
+            if (slot.image_available)
+                vkDestroySemaphore(s.device, slot.image_available, nullptr);
+            if (slot.fence)
+                vkDestroyFence(s.device, slot.fence, nullptr);
+            if (slot.commands)
+                vkDestroyCommandPool(s.device, slot.commands, nullptr);
+        }
+        s.texture_memory_pages.clear();
         vkDestroyDevice(s.device, nullptr);
+    }
+    if (s.surface && s.instance) {
+        vkDestroySurfaceKHR(s.instance, s.surface, nullptr);
+        s.surface = VK_NULL_HANDLE;
     }
     if (s.instance)
         vkDestroyInstance(s.instance, nullptr);
@@ -2429,7 +4212,12 @@ void destroy_backend() {
 bool initialize_vulkan_backend(const VulkanBackendConfiguration &configuration,
                                std::string &error) {
     auto &s = state();
+    const auto previous_recoveries = s.report.vulkan_device_recoveries;
+    const bool previous_simulated = s.simulation_device_lost_triggered;
     destroy_backend();
+    s.report.vulkan_device_recoveries = previous_recoveries;
+    s.simulation_device_lost_triggered = previous_simulated;
+    s.last_configuration = configuration;
     if (const char *value = std::getenv("PSPRECOMP_VULKAN_STATE_CACHE"))
         s.cache_commands = std::strcmp(value, "0") != 0;
     if (const char *value = std::getenv("PSPRECOMP_GE_GPU_RAW_MODEL"))
@@ -2459,16 +4247,34 @@ bool initialize_vulkan_backend(const VulkanBackendConfiguration &configuration,
         s.texture_cache_entries = configuration.texture_cache_entries;
         s.texture_cache_bytes = VkDeviceSize(configuration.texture_cache_mb) * 1024u * 1024u;
         s.anisotropy = static_cast<float>(configuration.anisotropic_filtering);
+        s.requested_msaa = configuration.msaa;
+        s.requested_depth_bits = configuration.depth_precision;
         s.async_readback = configuration.async_readback;
         s.performance_tuning = configuration.performance_tuning;
-#ifdef _WIN32
         const char *async_hd = std::getenv("PSPRECOMP_VULKAN_ASYNC_HD");
-        s.async_hd = vcs_configuration().texture_replacements &&
-            (!async_hd || std::strcmp(async_hd, "0") != 0);
+        if (!async_hd) async_hd = std::getenv("PSPRECOMP_DX12_ASYNC_HD");
+        const bool want_async_hd = !async_hd || std::strcmp(async_hd, "0") != 0;
+        bool warm_world = false;
+#ifdef _WIN32
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        const auto *preload = std::getenv("PSPRECOMP_VULKAN_PRELOAD_HD");
+        if (!preload) preload = std::getenv("PSPRECOMP_DX12_PRELOAD_HD");
+        warm_world = (!preload || std::strcmp(preload, "0") != 0) &&
+            GlobalMemoryStatusEx(&memory) && memory.ullAvailPhys >= (5ull << 30);
 #endif
+        if (vcs_configuration().texture_replacements)
+            configure_texture_replacement_async(want_async_hd, warm_world);
+        s.async_hd = vcs_configuration().texture_replacements && texture_replacement_async();
         if (!s.width || !s.height)
             throw std::runtime_error("Vulkan target size must be positive");
         create_backend();
+        if (registered_native_window()) {
+            s.native_window = registered_native_window();
+            (void)create_vulkan_swapchain(s);
+            s.report.message = build_backend_status_message(s);
+        }
+        warm_texture_reserve(s);
         std::cout << "[Vulkan] " << s.report.message << "; validation="
                   << (s.validation ? "on" : "off") << "; anisotropy=" << s.anisotropy
                   << "x; async_readback=" << s.async_readback << '\n';
@@ -2479,17 +4285,12 @@ bool initialize_vulkan_backend(const VulkanBackendConfiguration &configuration,
         return false;
     }
 }
-bool initialize_ge_gpu_backend(std::string &error) {
+namespace {
+bool build_vulkan_backend_configuration(bool enabled, VulkanBackendConfiguration &configuration,
+                                        std::string &error) {
     const auto &rendering = vcs_configuration().rendering;
-    bool enabled = rendering.backend == RenderingBackend::Vulkan;
-    if (const char *mode = std::getenv("PSPRECOMP_GE_BACKEND"))
-        enabled = std::string(mode) == "vulkan";
-    if (enabled && rendering.msaa != 1) {
-        error = "Vulkan GE currently requires MSAA=1";
-        return false;
-    }
     const auto size = resolve_internal_resolution(rendering);
-    VulkanBackendConfiguration configuration;
+    configuration = {};
     configuration.enabled = enabled;
     configuration.performance_tuning = rendering.performance_tuning;
     configuration.width = size.width;
@@ -2497,6 +4298,8 @@ bool initialize_ge_gpu_backend(std::string &error) {
     configuration.texture_cache_entries = rendering.texture_cache_entries;
     configuration.texture_cache_mb = rendering.texture_cache_mb;
     configuration.anisotropic_filtering = rendering.anisotropic_filtering;
+    configuration.msaa = rendering.msaa;
+    configuration.depth_precision = rendering.depth_precision;
     configuration.fxaa = rendering.smaa;
     configuration.dlss = rendering.dlss;
     configuration.fsr_temporal = rendering.fsr_temporal != Fsr1Quality::Off;
@@ -2522,17 +4325,36 @@ bool initialize_ge_gpu_backend(std::string &error) {
                             rendering.fsr1 == Fsr1Quality::Quality ? 1.5f : 1.3f;
         configuration.output_width = output.width;
         configuration.output_height = output.height;
-        configuration.width = std::max(480u, static_cast<std::uint32_t>(output.width / ratio + 0.5f));
-        configuration.height = std::max(272u, static_cast<std::uint32_t>(output.height / ratio + 0.5f));
+        if (configuration.fsr_temporal || rendering.dlss != DlssQuality::Off) {
+            const auto dims = dx12_upscale_dimensions(output.width, output.height, ratio, 480u, 272u);
+            configuration.output_width = dims.upscale_output_width;
+            configuration.output_height = dims.upscale_output_height;
+            configuration.width = std::max(480u, dims.target_width);
+            configuration.height = std::max(272u, dims.target_height);
+        } else {
+            configuration.width = std::max(480u, static_cast<std::uint32_t>(output.width / ratio + 0.5f));
+            configuration.height = std::max(272u, static_cast<std::uint32_t>(output.height / ratio + 0.5f));
+        }
     }
     configuration.async_readback = true;
     if (const char *value = std::getenv("PSPRECOMP_VULKAN_ASYNC"))
         configuration.async_readback = *value && std::strcmp(value, "0") != 0;
+    return true;
+}
+} // namespace
+bool initialize_ge_gpu_backend(std::string &error) {
+    const auto &rendering = vcs_configuration().rendering;
+    bool enabled = rendering.backend == RenderingBackend::Vulkan;
+    if (const char *mode = std::getenv("PSPRECOMP_GE_BACKEND"))
+        enabled = std::string(mode) == "vulkan";
+    VulkanBackendConfiguration configuration;
+    if (!build_vulkan_backend_configuration(enabled, configuration, error))
+        return false;
     return initialize_vulkan_backend(configuration, error);
 }
 
-void shutdown_ge_gpu_backend() noexcept { destroy_backend(); }
-void shutdown_ge_gpu_backend_for_exit() noexcept { shutdown_ge_gpu_backend(); }
+void shutdown_ge_gpu_backend() noexcept { destroy_backend(false); }
+void shutdown_ge_gpu_backend_for_exit() noexcept { destroy_backend(true); }
 bool ge_gpu_backend_active() noexcept { return state().enabled; }
 bool ge_gpu_backend_transfer_ready() noexcept { return state().enabled; }
 bool ge_gpu_backend_graphics_ready() noexcept { return state().enabled; }
@@ -2576,31 +4398,57 @@ void ge_gpu_backend_record_draw(const GeGpuDrawDescriptor &d) noexcept {
 }
 void ge_gpu_backend_observe_camera(const std::array<float, 12> &view,
                                    const std::array<float, 16> &projection,
-                                   const std::array<float, 6> &viewport, const std::array<float, 3> &,
+                                   const std::array<float, 6> &viewport,
+                                   const std::array<float, 3> &camera_position,
                                    const GeGpuDrawDescriptor &draw, std::uint32_t weight,
                                    const std::array<float, 2> &depth_viewport) noexcept {
     auto &s = state();
     auto &capture = s.temporal;
-    if ((!capture.enabled && !s.dlss.active) || !weight || draw.through || draw.clear_mode || !draw.depth_test_enabled ||
+    const bool want_temporal = capture.enabled || s.dlss.active;
+    const bool want_clouds = vcs_configuration().volumetric_clouds.enabled;
+    if (!s.enabled || (!want_temporal && !want_clouds) || !weight || draw.through || draw.clear_mode ||
+        !draw.depth_test_enabled ||
         (projection[3] == 0.0f && projection[7] == 0.0f && projection[11] == 0.0f))
         return;
+    const auto finite = [](float value) { return std::isfinite(value); };
+    if (!std::all_of(view.begin(), view.end(), finite) ||
+        !std::all_of(projection.begin(), projection.end(), finite) ||
+        !std::all_of(viewport.begin(), viewport.end(), finite) ||
+        !std::all_of(depth_viewport.begin(), depth_viewport.end(), finite))
+        return;
     const auto target = draw.framebuffer_address & address_mask;
-    const auto candidates = std::span(capture.cameras).first(capture.camera_count);
-    for (auto &candidate : candidates) {
-        if (candidate.target == target && candidate.view == view &&
-            candidate.projection == projection && candidate.viewport == viewport &&
-            candidate.depth_viewport == depth_viewport) {
-            candidate.weight += weight;
-            return;
+    if (want_temporal) {
+        const auto candidates = std::span(capture.cameras).first(capture.camera_count);
+        bool merged = false;
+        for (auto &candidate : candidates) {
+            if (candidate.target == target && candidate.view == view &&
+                candidate.projection == projection && candidate.viewport == viewport &&
+                candidate.depth_viewport == depth_viewport) {
+                candidate.weight += weight;
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && capture.camera_count < capture.cameras.size())
+            capture.cameras[capture.camera_count++] = {view, projection, viewport, depth_viewport, target, weight};
+    }
+    if (want_clouds && std::all_of(camera_position.begin(), camera_position.end(), finite)) {
+        const std::uint64_t occluding = (draw.depth_function & 7u) >= 2u ? weight : 0u;
+        for (auto &candidate : s.cloud_cameras) {
+            if (candidate.target == target && candidate.view == view &&
+                candidate.projection == projection && candidate.viewport == viewport &&
+                candidate.depth_viewport == depth_viewport) {
+                candidate.weight += weight;
+                candidate.camera_position = camera_position;
+                candidate.occluding_weight += occluding;
+                return;
+            }
+        }
+        if (s.cloud_cameras.size() < 16u) {
+            s.cloud_cameras.push_back({view, projection, viewport, camera_position,
+                                       depth_viewport, target, weight, occluding});
         }
     }
-    const auto finite = [](float value) { return std::isfinite(value); };
-    if (capture.camera_count < capture.cameras.size() &&
-        std::all_of(view.begin(), view.end(), finite) &&
-        std::all_of(projection.begin(), projection.end(), finite) &&
-        std::all_of(viewport.begin(), viewport.end(), finite) &&
-        std::all_of(depth_viewport.begin(), depth_viewport.end(), finite))
-        capture.cameras[capture.camera_count++] = {view, projection, viewport, depth_viewport, target, weight};
 }
 bool ge_gpu_backend_stage_vertices(const GeGpuDrawDescriptor &,
                                    std::span<const GeGpuVertex>) noexcept {
@@ -2709,7 +4557,7 @@ bool ge_gpu_backend_retry_texture_replacement(const GeGpuDrawDescriptor &d, std:
     auto &s = state();
     auto *t = find_texture(texture_key(d));
     if (!s.async_hd || !id || !t || t->replacement || t->signature != d.texture_content_signature ||
-        (!t->image && t->pending.empty()))
+        (!t->image && pending_span(*t).empty()))
         return false;
     t->pending_replacement = id;
     t->retry_epoch = s.epoch + 3;
@@ -2723,7 +4571,45 @@ bool ge_gpu_backend_texture_available(const GeGpuDrawDescriptor &d) noexcept {
     if (is_feedback(d))
         return true;
     const auto *texture=find_texture(texture_key(d));
-    return texture && (texture->image || !texture->pending.empty());
+    return texture && (texture->image || !pending_span(*texture).empty());
+}
+bool vulkan_upload_replacement(const GeGpuDrawDescriptor &d, const TextureReplacement &image) noexcept {
+    if (!state().enabled || !image || !image.owner)
+        return false;
+    try {
+        if (!image.width || !image.height || !image.levels || image.levels > kMaxTextureMipLevels)
+            return false;
+        auto &s = state();
+        const auto key = texture_key(d);
+        auto &t = s.textures[key];
+        remember_texture(key, t);
+        if (t.width != image.width || t.height != image.height || t.levels != image.levels)
+            set_texture_image(t, {});
+        t.width = image.width;
+        t.height = image.height;
+        t.levels = image.levels;
+        if (!t.pending_queued) {
+            s.pending_texture_keys.push_back(key);
+            t.pending_queued = true;
+        }
+        clear_pending_texture(t);
+        t.pending_view = image.pixels;
+        t.pending_owner = image.owner;
+        s.pending_texture_bytes += image.pixels.size();
+        t.signature = d.texture_content_signature;
+        t.replacement = d.texture_replacement_id != 0;
+        t.pending_replacement = t.retry_epoch = 0;
+        t.share_key = t.replacement ? d.texture_replacement_id :
+            mix(d.texture_image_key_hint ? d.texture_image_key_hint : image_key(d), d.texture_content_signature);
+        t.checked_epoch = t.used_epoch = s.epoch;
+        s.report.last_texture_width = image.width;
+        s.report.last_texture_height = image.height;
+        s.report.unique_texture_keys = s.textures.size();
+        return true;
+    } catch (const std::exception &e) {
+        fail("texture replacement upload", e);
+        return false;
+    }
 }
 bool ge_gpu_backend_upload_decoded_texture_chain_packed(const GeGpuDrawDescriptor &d,
                                                         std::uint32_t w, std::uint32_t h,
@@ -2829,8 +4715,30 @@ bool ge_gpu_backend_copy_last_texture_rgba(std::span<std::byte> out) noexcept {
     std::copy(v.begin(), v.end(), out.begin());
     return true;
 }
-GeGpuWidescreenHud ge_gpu_backend_widescreen_hud(const GeGpuDrawDescriptor &) noexcept {
-    return {};
+GeGpuWidescreenHud ge_gpu_backend_widescreen_hud(const GeGpuDrawDescriptor &draw) noexcept {
+    GeGpuWidescreenHud hud{};
+    const auto &s = state();
+    if (!s.enabled) return hud;
+
+    const VcsConfiguration &config = vcs_configuration();
+    if (!config.initialized || !config.widescreen.enabled) return hud;
+
+    const DisplaySurfaceDimensions output =
+        resolve_display_surface_dimensions(config.display);
+    const float shrink = widescreen_stretch_factor(config, output.width, output.height);
+    if (!std::isfinite(shrink) || shrink <= 0.0f || std::abs(shrink - 1.0f) < 1.0e-5f)
+        return hud;
+
+    std::uint32_t logical_width = 480u;
+    if (const auto found = s.targets.find(draw.framebuffer_address & address_mask);
+        found != s.targets.end()) {
+        logical_width = std::max<std::uint32_t>(1u, found->second->logical_width);
+    }
+
+    hud.shrink = shrink;
+    hud.display_scale_x = 480.0f / static_cast<float>(logical_width);
+    hud.source_center = static_cast<float>(logical_width) * 0.5f;
+    return hud;
 }
 void ge_gpu_backend_note_through_extent(const GeGpuDrawDescriptor &, float, float) noexcept {}
 void ge_gpu_backend_accumulate_color_triangles(const GeGpuDrawDescriptor &d,
@@ -2998,7 +4906,26 @@ bool ge_gpu_backend_accumulate_raw_model(const GeGpuDrawDescriptor &d,
         fail("accumulate raw model",e);return false;
     }
 }
-void ge_gpu_backend_set_native_window(void *) noexcept {}
+void ge_gpu_backend_set_native_window(void *native_window) noexcept {
+    registered_native_window() = native_window;
+    auto &s = state();
+    if (s.native_window == native_window) return;
+    if (!s.device || !s.enabled) {
+        s.native_window = native_window;
+        return;
+    }
+    try {
+        (void)wait_all_frames(s);
+        if (s.device) vkDeviceWaitIdle(s.device);
+        destroy_vulkan_swapchain(s, true);
+        s.native_window = native_window;
+        if (s.native_window && s.swapchain_extension_enabled && !s.window_copy_mode)
+            (void)create_vulkan_swapchain(s);
+        s.report.message = build_backend_status_message(s);
+    } catch (const std::exception &e) {
+        fail("set_native_window", e);
+    }
+}
 void ge_gpu_backend_set_display_framebuffer(std::uint32_t address) noexcept {
     state().display = address & address_mask;
 }
@@ -3023,42 +4950,22 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                 std::cerr<<"[Vulkan raw model] enabled="<<enabled<<" vblank="<<vblank<<'\n';
             }
         }
-        bool previous_ready = false;
-        // Wait at the following GE boundary, after the CPU has prepared the
-        // next frame. Never reset the arena or retire in-flight images sooner.
-        if (s.pending_submission) {
-            const auto waiting = std::chrono::steady_clock::now();
-            check(vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 10'000'000'000ull), "vkWaitForFences");
-            const auto completed = std::chrono::steady_clock::now();
-            s.wait_ms += std::chrono::duration<double, std::milli>(completed-waiting).count();
-            if (s.timing_diagnostic) {
-                ++s.report.perf_wait_for_frame_calls;
-                s.report.perf_wait_for_frame_ns +=
-                    std::chrono::duration_cast<std::chrono::nanoseconds>(completed - waiting).count();
-                s.report.perf_wait_for_frame_source_vblank = s.pending_vblank;
-            }
-            s.pending_submission = false;
-            report_temporal_scene();
-            previous_ready = s.pending_frame;
-            if (previous_ready) {
-                publish_frame_readback(s);
-                complete_midpoint(s, s.pending_vblank);
-                s.readback_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-completed).count();
-                s.owned = s.pending_display;
-                s.report.presented_framebuffer_target = s.pending_display;
-                s.report.game_frame_vblank = s.pending_vblank;
-            }
-            s.pending_frame = false;
-            const auto release_started = s.timing_diagnostic ? Clock::now() : Clock::time_point{};
-            s.inflight_images.clear();
-            add_time(s.report.perf_vulkan_inflight_release_ns, release_started);
-            report_gpu_execution(s);
+        if (const char *sim = std::getenv("PSPRECOMP_VULKAN_SIMULATE_DEVICE_LOST_ONCE");
+            sim && std::strcmp(sim, "1") == 0 && !s.simulation_device_lost_triggered) {
+            s.simulation_device_lost_triggered = true;
+            throw DeviceLostError("simulated device lost");
         }
-        drain_retired_textures(s, 32u, true);
+        bool previous_ready = false;
         if (s.batches.empty()) {
+            previous_ready = wait_all_frames(s);
             s.temporal.camera_count = 0;
+            s.cloud_cameras.clear();
             return previous_ready;
         }
+        s.frame_index = (s.frame_index + 1u) % kFramesInFlight;
+        auto &slot = active_frame(s);
+        previous_ready = complete_frame_slot(s, slot, true);
+        drain_retired_textures(s, 32u, true);
         // sceDisplaySetFrameBuf can select a back buffer after its GE draws
         // were collected. While offscreen, that buffer may have been sampled
         // as a padded 512x512 texture. Neither texture dimensions nor memory
@@ -3073,7 +4980,7 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         const bool recycle_for_pending_upload = s.recycle_texture_object_limit != 0u &&
             std::any_of(s.pending_texture_keys.begin(), s.pending_texture_keys.end(), [&](std::uint64_t key) {
                 const auto texture = s.textures.find(key);
-                return texture != s.textures.end() && !texture->second.pending.empty();
+                return texture != s.textures.end() && !pending_span(texture->second).empty();
             });
         prune_caches(recyclable, recycle_for_pending_upload);
         add_time(s.report.perf_vulkan_cache_prune_ns, frame_started);
@@ -3086,12 +4993,12 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         VkDeviceSize largest_upload = 4;
         for (const auto key : s.pending_texture_keys)
             if (const auto it = s.textures.find(key); it != s.textures.end())
-                largest_upload = std::max(largest_upload, VkDeviceSize(it->second.pending.size()));
+                largest_upload = std::max(largest_upload, VkDeviceSize(pending_span(it->second).size()));
         const auto required_arena = std::max(geometry_bytes, largest_upload);
-        if (required_arena > s.arena.size || s.raw_vertices.size() > s.raw_buffer.size)
+        if (required_arena > slot.arena.size || s.raw_vertices.size() > slot.raw_buffer.size)
             recyclable.clear();
-        reserve_arena(required_arena);
-        reserve_raw_buffer();
+        reserve_arena(slot, required_arena);
+        reserve_raw_buffer(slot);
         begin_commands();
         const auto textures_started = s.timing_diagnostic ? Clock::now() : Clock::time_point{};
         for (const auto key : s.pending_texture_keys) {
@@ -3100,7 +5007,8 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             if (it == s.textures.end()) continue; // Evicted before its upload.
             auto &t = it->second;
             t.pending_queued = false;
-            if (!t.pending.empty()) {
+            const auto upload_bytes = pending_span(t);
+            if (!upload_bytes.empty()) {
                 // Allocate a fresh image on content change: another sampler key may
                 // still legitimately refer to the previous shared image.
                 auto &images = t.replacement ? s.shared_replacements : s.shared_images;
@@ -3116,6 +5024,8 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                     auto image = reuse_texture_object(recyclable, t);
                     if (image) {
                         ++s.report.vulkan_texture_object_reuses;
+                    } else if ((image = take_reserved_texture(s, t.width, t.height, t.levels))) {
+                        // Acquired pre-allocated image from startup reserve.
                     } else {
                         image = create_image(t.width, t.height, t.levels,
                                              false, false, false, VK_FORMAT_UNDEFINED, true, &recyclable);
@@ -3126,9 +5036,9 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                         }
                     }
                     set_texture_image(t, std::move(image));
-                    upload(*t.image, t.pending);
+                    upload(*t.image, upload_bytes);
                     ++s.report.texture_image_uploads;
-                    s.report.texture_image_upload_bytes += t.pending.size();
+                    s.report.texture_image_upload_bytes += upload_bytes.size();
                     weak = t.image;
                 }
                 t.image->pending_replacement = t.pending_replacement;
@@ -3143,7 +5053,7 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         add_time(s.report.perf_vulkan_pending_texture_ns, textures_started);
         // Actual device allocations can exceed the pending pixel byte estimate.
         drain_retired_textures(s, 0u, true);
-        if (geometry_bytes > s.arena.size - s.cursor) {
+        if (geometry_bytes > slot.arena.size - slot.cursor) {
             submit(Submission::UploadFlush);
             ++s.report.upload_batch_flushes;
             begin_commands();
@@ -3152,19 +5062,19 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         // Unchanged draws need neither a texture lookup nor a weak-map rewrite
         // here; their descriptor lookup below already resolves the same image.
         auto vertex_offset = allocate(s.vertices.size() * sizeof(GeGpuVertex));
-        if (!s.vertices.empty()) std::memcpy(s.arena.mapped + vertex_offset, s.vertices.data(),
+        if (!s.vertices.empty()) std::memcpy(slot.arena.mapped + vertex_offset, s.vertices.data(),
                     s.vertices.size() * sizeof(GeGpuVertex));
         const auto packed_offset = allocate(s.packed_vertices.size());
         if (!s.packed_vertices.empty())
-            std::memcpy(s.arena.mapped + packed_offset, s.packed_vertices.data(), s.packed_vertices.size());
+            std::memcpy(slot.arena.mapped + packed_offset, s.packed_vertices.data(), s.packed_vertices.size());
         const auto index_offset = allocate(s.indices.size() * sizeof(std::uint32_t));
         if (!s.indices.empty()) {
-            std::memcpy(s.arena.mapped + index_offset, s.indices.data(), s.indices.size() * sizeof(std::uint32_t));
-            vkCmdBindIndexBuffer(s.command, s.arena.buffer, index_offset, VK_INDEX_TYPE_UINT32);
+            std::memcpy(slot.arena.mapped + index_offset, s.indices.data(), s.indices.size() * sizeof(std::uint32_t));
+            vkCmdBindIndexBuffer(slot.command, slot.arena.buffer, index_offset, VK_INDEX_TYPE_UINT32);
         }
         const auto model_offset=allocate(s.models.size()*model_stride,s.uniform_alignment);
         for(std::size_t i=0;i<s.models.size();++i)
-            std::memcpy(s.arena.mapped+model_offset+i*model_stride,&s.models[i],sizeof(GeGpuModelState));
+            std::memcpy(slot.arena.mapped+model_offset+i*model_stride,&s.models[i],sizeof(GeGpuModelState));
         s.report.staged_vertices += s.vertices.size() + s.packed_vertices.size() / 10 + s.frame_raw_vertices;
         s.report.staged_bytes += s.vertices.size() * sizeof(GeGpuVertex) +
             s.packed_vertices.size() + s.raw_vertices.size() + s.indices.size() * sizeof(std::uint32_t);
@@ -3199,10 +5109,26 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                 return dlss.scene.get();
             return nullptr;
         };
+        const CloudCameraCandidate *cloud_camera =
+            s.clouds.available && vcs_configuration().volumetric_clouds.enabled
+                ? select_cloud_camera(s) : nullptr;
+        const CloudUniformData clouds_uniform =
+            cloud_camera ? cloud_present_constants(s) : CloudUniformData{};
+        const bool cloud_pass_ready = cloud_camera != nullptr &&
+            (std::bit_cast<std::uint32_t>(clouds_uniform.camera_settings[3]) & 0x10000u) != 0u &&
+            s.clouds.history[0] && s.clouds.history[1] && s.clouds.march &&
+            s.clouds.march_pipeline && s.clouds.resolve_pipeline && s.clouds.composite_pipeline;
+        const std::uint32_t cloud_target_address = cloud_camera ? cloud_camera->target : 0u;
+        bool clouds_injected = false;
+        bool cloud_depth_writing_world_seen = false;
         for (const auto &b : s.batches) {
             auto &native = target_for(b.draw.framebuffer_address);
             Target *output = temporal_source(native.address);
             if (output && output->epoch != s.epoch) output = nullptr;
+            const bool cloud_target_batch = cloud_pass_ready && native.address == cloud_target_address;
+            if (cloud_target_batch && !b.draw.clear_mode &&
+                b.draw.depth_test_enabled && b.draw.depth_write_enabled)
+                cloud_depth_writing_world_seen = true;
             const bool feedback = is_feedback(b.draw) && !b.draw.clear_mode;
             const auto source_address = b.draw.texture_address & address_mask;
             Target *enhanced_source = feedback ? temporal_source(source_address) : nullptr;
@@ -3224,7 +5150,9 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                 if (feedback) {
                     auto &source = enhanced_source ? *enhanced_source : target_for(b.draw.texture_address);
                     ensure_target(source);
+                    resolve_target(source);
                     if (&source == &t) {
+                        end_pass();
                         if (!t.snapshot)
                             t.snapshot = create_image(source.color->width, source.color->height);
                         transition(*source.color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -3233,7 +5161,7 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                         copy.srcSubresource =
                             copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                         copy.extent = {source.color->width, source.color->height, 1};
-                        vkCmdCopyImage(s.command, source.color->image, source.color->layout,
+                        vkCmdCopyImage(slot.command, source.color->image, source.color->layout,
                                        t.snapshot->image, t.snapshot->layout, 1, &copy);
                         texture = t.snapshot;
                     } else
@@ -3251,8 +5179,14 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             }
             retain_frame_image(texture);
             transition(*texture, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            begin_target(t);
-            auto pipeline = pipeline_for(b);
+            if (!clouds_injected && cloud_target_batch && cloud_depth_writing_world_seen &&
+                !b.draw.clear_mode && b.draw.depth_test_enabled && !b.draw.depth_write_enabled) {
+                record_clouds_into_world_target(s, t, clouds_uniform);
+                clouds_injected = true;
+            } else {
+                begin_target(t);
+            }
+            auto pipeline = pipeline_for(b, output != nullptr);
             auto &bound = s.bound;
             // Count emitted/reused state calls separately from actual draws.
             const auto changed = [&](bool different) {
@@ -3261,13 +5195,13 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                 return emit;
             };
             if (changed(bound.pipeline != pipeline)) {
-                vkCmdBindPipeline(s.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+                vkCmdBindPipeline(slot.command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
                 bound.pipeline = pipeline;
             }
             const auto target_width = t.color->width, target_height = t.color->height;
             VkViewport viewport{0, 0, float(target_width), float(target_height), 0, 1};
             if (changed(!bound.have_viewport || std::memcmp(&bound.viewport, &viewport, sizeof(viewport)) != 0)) {
-                vkCmdSetViewport(s.command, 0, 1, &viewport);
+                vkCmdSetViewport(slot.command, 0, 1, &viewport);
                 bound.viewport = viewport;
                 bound.have_viewport = true;
             }
@@ -3283,7 +5217,7 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                 continue;
             VkRect2D scissor{{x0, y0}, {std::uint32_t(x1 - x0), std::uint32_t(y1 - y0)}};
             if (changed(!bound.have_scissor || std::memcmp(&bound.scissor, &scissor, sizeof(scissor)) != 0)) {
-                vkCmdSetScissor(s.command, 0, 1, &scissor);
+                vkCmdSetScissor(slot.command, 0, 1, &scissor);
                 bound.scissor = scissor;
                 bound.have_scissor = true;
             }
@@ -3291,7 +5225,7 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             float constants[] = {float(fix & 255) / 255, float((fix >> 8) & 255) / 255,
                                  float((fix >> 16) & 255) / 255, 1};
             if (changed(!bound.have_blend || std::memcmp(bound.blend.data(), constants, sizeof(constants)) != 0)) {
-                vkCmdSetBlendConstants(s.command, constants);
+                vkCmdSetBlendConstants(slot.command, constants);
                 std::copy_n(constants, 4, bound.blend.begin());
                 bound.have_blend = true;
             }
@@ -3305,33 +5239,33 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                 std::memcmp(&bound.uniform, &u, sizeof(u)) != 0;
             if (uniform_changed) {
                 const auto offset = allocate(sizeof(u), s.uniform_alignment);
-                std::memcpy(s.arena.mapped + offset, &u, sizeof(u));
+                std::memcpy(slot.arena.mapped + offset, &u, sizeof(u));
                 bound.uniform = u;
                 bound.uniform_offset = static_cast<std::uint32_t>(offset);
                 bound.have_uniform = true;
                 ++s.report.uniform_uploads;
             }
             std::array<VkDescriptorSet, 2> sets{
-                descriptor(*texture, sampler_for(b.draw, is_feedback(b.draw), texture->levels)), s.uniform_set};
+                descriptor(*texture, sampler_for(b.draw, is_feedback(b.draw), texture->levels)), slot.uniform_set};
             const bool texture_changed = !s.cache_commands || bound.texture != sets[0];
             if (changed(texture_changed || uniform_changed)) {
                 // Bind both in one call when both changed; otherwise preserve
                 // the unchanged set, including its dynamic uniform offset.
                 const unsigned first = texture_changed ? 0 : 1;
                 const unsigned count = texture_changed && uniform_changed ? 2 : 1;
-                vkCmdBindDescriptorSets(s.command, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipeline_layout,
+                vkCmdBindDescriptorSets(slot.command, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipeline_layout,
                     first, count, sets.data() + first, uniform_changed ? 1 : 0,
                     uniform_changed ? &bound.uniform_offset : nullptr);
                 bound.texture = sets[0];
             }
             if(b.raw) {
                 const auto offset=static_cast<std::uint32_t>(model_offset+b.model_index*model_stride);
-                vkCmdBindDescriptorSets(s.command,VK_PIPELINE_BIND_POINT_GRAPHICS,s.pipeline_layout,
-                    2,1,&s.model_set,1,&offset);
+                vkCmdBindDescriptorSets(slot.command,VK_PIPELINE_BIND_POINT_GRAPHICS,s.pipeline_layout,
+                    2,1,&slot.model_set,1,&offset);
             }
             const auto offset_in_buffer = b.packed ? packed_offset : vertex_offset;
             if (!b.raw && changed(!bound.have_vertex || bound.vertex_offset != offset_in_buffer)) {
-                vkCmdBindVertexBuffers(s.command, 0, 1, &s.arena.buffer, &offset_in_buffer);
+                vkCmdBindVertexBuffers(slot.command, 0, 1, &slot.arena.buffer, &offset_in_buffer);
                 bound.vertex_offset = offset_in_buffer;
                 bound.have_vertex = true;
             }
@@ -3339,9 +5273,9 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             // Do not issue an indexed draw without a bound index buffer.
             if (b.count) {
                 if (b.indexed)
-                    vkCmdDrawIndexed(s.command, b.count, 1, b.first_index, std::int32_t(b.first), 0);
+                    vkCmdDrawIndexed(slot.command, b.count, 1, b.first_index, std::int32_t(b.first), 0);
                 else
-                    vkCmdDraw(s.command, b.count, 1, b.first, 0);
+                    vkCmdDraw(slot.command, b.count, 1, b.first, 0);
             }
             if (b.draw.texture_enabled && !textured)
                 ++s.report.missing_texture_draw_calls;
@@ -3350,9 +5284,20 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             if (textured)
                 ++s.report.textured_game_draw_calls;
             if (&b == scene_end) {
+                if (cloud_pass_ready && !clouds_injected && cloud_depth_writing_world_seen &&
+                    t.address == cloud_target_address) {
+                    record_clouds_into_world_target(s, t, clouds_uniform);
+                    clouds_injected = true;
+                }
                 if (s.temporal.enabled) capture_temporal_scene(t, *camera, vblank);
                 if (temporal_render)
                     (void)reconstruct_temporal_scene(t, world_to_clip, clip_to_world, jitter, *camera, vblank);
+            }
+        }
+        if (cloud_pass_ready && !clouds_injected && cloud_depth_writing_world_seen) {
+            if (auto cloud_it = s.targets.find(cloud_target_address); cloud_it != s.targets.end()) {
+                record_clouds_into_world_target(s, *cloud_it->second, clouds_uniform);
+                clouds_injected = true;
             }
         }
         end_pass();
@@ -3377,7 +5322,11 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         const bool ready = (high && high->rendered) || (found != s.targets.end() && found->second->rendered &&
             found->second->color->width == s.width && found->second->color->height == s.height &&
             (found->second->epoch == s.epoch || s.owned != s.display));
+        const std::size_t readback_slot = s.readback[1].buffer ? s.frame_index : 0u;
+        bool direct_swapchain_present = false;
+        std::uint32_t swapchain_image_index = 0u;
         if (ready) {
+            if (!high) resolve_target(*found->second);
             auto *color = high ? high->color.get() : found->second->color.get();
             if (high && (++dlss.presented == 1 || dlss.presented % 120 == 0))
                 std::cerr << (dlss.fsr ? "[FSR] " : "[DLSS] ") << "presented frames="
@@ -3391,18 +5340,142 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
                 postprocess(*s.post_upscaled, *s.post_sharpened, PostPass::Rcas);
                 color = s.post_sharpened.get();
             }
-            generate_midpoint(s, *color, vblank);
-            record_frame_readback(s, *color, s.readback[s.write_readback_slot]);
+            if (vcs::hdr_post_enabled()) {
+                color = apply_hdr_postprocess(s, *color);
+            } else if (s.hdr.initialized && s.hdr.width != 0u) {
+                (void)wait_all_frames(s);
+                destroy_hdr_targets(s);
+            }
+#ifdef _WIN32
+            if (s.swapchain != VK_NULL_HANDLE && !s.window_copy_mode && s.native_window) {
+                RECT client{};
+                const bool size_ok = GetClientRect(static_cast<HWND>(s.native_window), &client);
+                const auto cur_w = static_cast<std::uint32_t>(std::max<LONG>(0, client.right - client.left));
+                const auto cur_h = static_cast<std::uint32_t>(std::max<LONG>(0, client.bottom - client.top));
+                if (s.swapchain_needs_recreate ||
+                    (size_ok && (cur_w != s.swapchain_extent.width || cur_h != s.swapchain_extent.height))) {
+                    (void)wait_all_frames(s);
+                    vkDeviceWaitIdle(s.device);
+                    (void)create_vulkan_swapchain(s);
+                }
+                if (s.swapchain != VK_NULL_HANDLE) {
+                    VkResult acquire = vkAcquireNextImageKHR(
+                        s.device, s.swapchain, 100'000'000ull, slot.image_available, VK_NULL_HANDLE,
+                        &swapchain_image_index);
+                    if (acquire == VK_ERROR_OUT_OF_DATE_KHR) {
+                        (void)wait_all_frames(s);
+                        vkDeviceWaitIdle(s.device);
+                        if (create_vulkan_swapchain(s)) {
+                            acquire = vkAcquireNextImageKHR(
+                                s.device, s.swapchain, 100'000'000ull, slot.image_available, VK_NULL_HANDLE,
+                                &swapchain_image_index);
+                        }
+                    } else if (acquire == VK_ERROR_SURFACE_LOST_KHR) {
+                        (void)wait_all_frames(s);
+                        vkDeviceWaitIdle(s.device);
+                        destroy_vulkan_swapchain(s, true);
+                        if (create_vulkan_swapchain(s)) {
+                            acquire = vkAcquireNextImageKHR(
+                                s.device, s.swapchain, 100'000'000ull, slot.image_available, VK_NULL_HANDLE,
+                                &swapchain_image_index);
+                        }
+                    }
+                    if (acquire == VK_ERROR_DEVICE_LOST)
+                        throw DeviceLostError("vkAcquireNextImageKHR failed: VK_ERROR_DEVICE_LOST");
+                    if (acquire == VK_SUCCESS || acquire == VK_SUBOPTIMAL_KHR) {
+                        if (acquire == VK_SUBOPTIMAL_KHR) s.swapchain_needs_recreate = true;
+                        direct_swapchain_present = true;
+                        const auto command = slot.command;
+                        const VkImage sc_image = s.swapchain_images[swapchain_image_index];
+                        const VkImageLayout old_layout = s.swapchain_layouts[swapchain_image_index];
+                        const auto barrier_to = [&](VkImageLayout from, VkImageLayout to,
+                                                    VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+                                                    VkAccessFlags src_access, VkAccessFlags dst_access) {
+                            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                            b.oldLayout = from;
+                            b.newLayout = to;
+                            b.srcAccessMask = src_access;
+                            b.dstAccessMask = dst_access;
+                            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                            b.image = sc_image;
+                            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                            vkCmdPipelineBarrier(command, src_stage, dst_stage, 0, 0, nullptr, 0, nullptr, 1, &b);
+                        };
+                        barrier_to(old_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   0, VK_ACCESS_TRANSFER_WRITE_BIT);
+                        const auto &display_cfg = vcs_configuration().display;
+                        const auto rect = calculate_presentation_rectangle(
+                            s.swapchain_extent.width, s.swapchain_extent.height,
+                            color->width, color->height,
+                            display_cfg.aspect_mode, display_cfg.integer_scale);
+                        if (rect.x != 0 || rect.y != 0 ||
+                            static_cast<std::uint32_t>(rect.width) != s.swapchain_extent.width ||
+                            static_cast<std::uint32_t>(rect.height) != s.swapchain_extent.height) {
+                            VkClearColorValue black{};
+                            VkImageSubresourceRange cr{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                            vkCmdClearColorImage(command, sc_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                                 &black, 1, &cr);
+                        }
+                        if (rect.width > 0 && rect.height > 0) {
+                            transition(*color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                            VkImageBlit blit{};
+                            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                            blit.srcOffsets[1] = {static_cast<std::int32_t>(color->width),
+                                                  static_cast<std::int32_t>(color->height), 1};
+                            blit.dstOffsets[0] = {rect.x, rect.y, 0};
+                            blit.dstOffsets[1] = {rect.x + rect.width, rect.y + rect.height, 1};
+                            const VkFilter filter = display_cfg.upscale_filter == DisplayUpscaleFilter::Nearest
+                                ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+                            vkCmdBlitImage(command, color->image, color->layout,
+                                           sc_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, filter);
+                        }
+                        barrier_to(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                   VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                   VK_ACCESS_TRANSFER_WRITE_BIT, 0);
+                        s.swapchain_layouts[swapchain_image_index] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                    }
+                }
+            }
+#endif
+            if (!direct_swapchain_present) {
+                generate_midpoint(s, *color, vblank);
+                if (!s.readback[1].buffer) {
+                    auto &other = s.frames[(s.frame_index + 1u) % kFramesInFlight];
+                    if (other.submitted && other.pending_frame)
+                        previous_ready |= complete_frame_slot(s, other, true);
+                }
+                record_frame_readback(s, *color, s.readback[readback_slot]);
+            }
         }
         const auto assembled = std::chrono::steady_clock::now();
-        if (s.async_readback) {
-            // Uploaded and sampled images were retained once per image while
-            // recording. Unused cache entries need no per-frame ownership work.
-            s.pending_frame = ready;
-            s.pending_vblank = vblank;
-            s.pending_display = s.display;
+        slot.pending_frame = ready && !direct_swapchain_present;
+        slot.vblank = vblank;
+        slot.display = s.display;
+        slot.readback_slot = readback_slot;
+        if (direct_swapchain_present) {
+            submit(Submission::Frame, false, vblank,
+                   slot.image_available, s.present_finished[swapchain_image_index]);
+            VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+            pi.waitSemaphoreCount = 1;
+            pi.pWaitSemaphores = &s.present_finished[swapchain_image_index];
+            pi.swapchainCount = 1;
+            pi.pSwapchains = &s.swapchain;
+            pi.pImageIndices = &swapchain_image_index;
+            const VkResult presented = vkQueuePresentKHR(s.queue, &pi);
+            if (presented == VK_ERROR_DEVICE_LOST)
+                throw DeviceLostError("vkQueuePresentKHR failed: VK_ERROR_DEVICE_LOST");
+            if (presented == VK_ERROR_OUT_OF_DATE_KHR || presented == VK_SUBOPTIMAL_KHR)
+                s.swapchain_needs_recreate = true;
+            ++s.direct_presents;
+            s.owned = s.display;
+            s.report.presented_framebuffer_target = s.display;
+            s.report.game_frame_vblank = vblank;
+            s.report.gpu_frame_presented_to_window = true;
+        } else {
+            submit(Submission::Frame, !s.async_readback, vblank);
         }
-        submit(Submission::Frame, !s.async_readback, vblank);
         if (!s.async_readback) report_temporal_scene();
         const auto completed = std::chrono::steady_clock::now();
         if (!s.async_readback) report_gpu_execution(s);
@@ -3414,12 +5487,13 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
         s.indices.clear();
         s.batches.clear();
         s.temporal.camera_count = 0;
+        s.cloud_cameras.clear();
         ++s.epoch;
         s.hd_uploads = 0;
         s.hd_bytes = 0;
         if (ready) {
             if (!s.async_readback) {
-                publish_frame_readback(s);
+                publish_frame_readback(s, readback_slot);
                 complete_midpoint(s, vblank);
                 s.readback_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-completed).count();
                 s.owned = s.display;
@@ -3461,6 +5535,31 @@ bool ge_gpu_backend_finish_color_frame(std::uint64_t vblank) noexcept {
             }
         }
         return s.async_readback ? previous_ready : ready;
+    } catch (const DeviceLostError &e) {
+        fail("device-lost", e);
+        s.vertices.clear();
+        s.packed_vertices.clear();
+        s.raw_vertices.clear(); s.models.clear(); s.frame_raw_vertices = 0;
+        s.indices.clear();
+        s.batches.clear();
+        s.pending_texture_keys.clear();
+        const auto saved_config = s.last_configuration;
+        const auto saved_display = s.display;
+        const auto saved_recoveries = s.report.vulkan_device_recoveries;
+        if (saved_config.enabled && saved_recoveries < 4u) {
+            std::string recover_error;
+            if (initialize_vulkan_backend(saved_config, recover_error)) {
+                s.display = saved_display;
+                s.report.vulkan_device_recoveries = saved_recoveries + 1u;
+                std::cerr << "[Vulkan] recovered from VK_ERROR_DEVICE_LOST (count="
+                          << s.report.vulkan_device_recoveries << ")\n";
+                return false;
+            }
+            s.report.message = "VK_ERROR_DEVICE_LOST recovery failed: " + recover_error;
+        }
+        s.enabled = false;
+        s.report.active = GeGpuBackendKind::Software;
+        return false;
     } catch (const std::exception &e) {
         fail("frame", e);
         s.vertices.clear();
@@ -3492,7 +5591,216 @@ std::span<const std::byte> ge_gpu_backend_interpolated_frame_rgba() noexcept {
     auto &fg = state().generation;
     return fg.active ? std::span<const std::byte>(fg.rgba) : std::span<const std::byte>{};
 }
-bool ge_gpu_backend_reconfigure(std::string &) { return false; }
+bool ge_gpu_backend_reconfigure(std::string &error) {
+    auto &s = state();
+    if (!s.enabled || !s.device) return false;
+    VulkanBackendConfiguration next;
+    if (!build_vulkan_backend_configuration(true, next, error)) return false;
+    if (next.output_width == 0u) next.output_width = next.width;
+    if (next.output_height == 0u) next.output_height = next.height;
+    if (next.output_width < next.width || next.output_height < next.height) {
+        error = "FSR 1 output must be at least the internal resolution";
+        return false;
+    }
+    if (next.output_width > s.device_limits.maxImageDimension2D ||
+        next.output_height > s.device_limits.maxImageDimension2D) {
+        error = "Output resolution exceeds Vulkan device limits";
+        return false;
+    }
+    try {
+        (void)wait_all_frames(s);
+        check(vkDeviceWaitIdle(s.device), "vkDeviceWaitIdle(reconfigure)");
+        const bool resolution_changed = s.width != next.width || s.height != next.height;
+        const bool output_changed = s.output_width != next.output_width || s.output_height != next.output_height;
+        const bool anisotropy_changed = static_cast<std::uint32_t>(s.anisotropy) != next.anisotropic_filtering;
+        const bool want_dlss = next.dlss != DlssQuality::Off;
+        const bool want_fsr_temporal = !want_dlss && next.fsr_temporal;
+        const bool fsr_toggled = s.dlss.fsr_requested != want_fsr_temporal;
+        const bool fxaa_or_fsr_toggled = s.fxaa != next.fxaa ||
+            s.fsr != (next.output_width != next.width || next.output_height != next.height);
+        const bool msaa_changed = s.requested_msaa != next.msaa;
+        const bool depth_changed = s.requested_depth_bits != next.depth_precision;
+
+        s.width = next.width;
+        s.height = next.height;
+        s.output_width = next.output_width;
+        s.output_height = next.output_height;
+        s.fxaa = next.fxaa;
+        s.fsr = s.output_width != s.width || s.output_height != s.height;
+        s.requested_msaa = next.msaa;
+        s.requested_depth_bits = next.depth_precision;
+        s.texture_cache_entries = next.texture_cache_entries;
+        s.texture_cache_bytes = VkDeviceSize(next.texture_cache_mb) * 1024u * 1024u;
+        s.anisotropy = s.sampler_anisotropy_available && next.anisotropic_filtering > 1u
+            ? std::clamp(float(next.anisotropic_filtering), 1.0f, s.device_limits.maxSamplerAnisotropy)
+            : 1.0f;
+
+        if ((s.fxaa || s.fsr) && !(s.color_support.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+            error = "Vulkan postprocessing requires RGBA8 storage images";
+            return false;
+        }
+
+        s.dlss.preset = static_cast<int>(next.dlss);
+        s.dlss.requested = want_dlss;
+        s.dlss.fsr_requested = want_fsr_temporal;
+        if (s.dlss.sdk) s.dlss.sdk->release_feature();
+        s.dlss.scene.reset();
+        s.dlss.compositions.clear();
+        s.dlss.history = {};
+        s.dlss.motion.reset();
+        s.dlss.bias.reset();
+        s.dlss.crop_color.reset();
+        s.dlss.crop_depth.reset();
+        s.dlss.upscale_color.reset();
+        s.dlss.fsr.reset();
+        s.dlss.active = false;
+
+        if (want_dlss && s.ngx_device_ready) {
+            if (!s.report.dlss_available) {
+                s.report.dlss_available = s.dlss.sdk->initialize(
+                    s.instance, s.physical, s.device, vkGetInstanceProcAddr, vkGetDeviceProcAddr, nullptr);
+            }
+            s.dlss.active = s.report.dlss_available;
+        } else if (want_fsr_temporal && s.fsr_device_ready) {
+            auto fsr = std::make_unique<VulkanFsr>();
+            s.report.fsr_temporal_available = fsr->initialize(
+                s.physical, s.device, true, s.width, s.height, s.output_width, s.output_height);
+            if (s.report.fsr_temporal_available) {
+                s.dlss.fsr = std::move(fsr);
+                s.dlss.active = true;
+            }
+        }
+        s.dlss.world_canvas_width = s.width;
+        s.dlss.world_canvas_height = s.height;
+        s.dlss.composed_canvas_width = s.output_width;
+        s.dlss.composed_canvas_height = s.output_height;
+        if (s.dlss.active && s.output_width > 0u && s.output_height > 0u) {
+            const float ratio = float(s.output_width) / float(std::max(1u, s.width));
+            const auto dims = dx12_upscale_dimensions(s.output_width, s.output_height, ratio, 480u, 272u);
+            s.dlss.world_canvas_width = dims.world_canvas_width;
+            s.dlss.world_canvas_height = dims.world_canvas_height;
+            s.dlss.composed_canvas_width = dims.composed_canvas_width;
+            s.dlss.composed_canvas_height = dims.composed_canvas_height;
+        }
+        if (s.dlss.active && !s.dlss.pipeline)
+            create_motion_pipeline();
+
+        VkFormat new_depth = kDepth;
+        std::uint32_t new_depth_bits = 32u;
+        choose_depth_format_for(s, new_depth, new_depth_bits);
+        s.depth_bits = new_depth_bits;
+        std::uint32_t new_msaa = 1u;
+        const VkSampleCountFlagBits new_samples = select_sample_count_for(s, new_msaa);
+        const bool pass_changed = new_depth != s.depth_format || new_samples != s.sample_count;
+        s.depth_format = new_depth;
+        s.sample_count = new_samples;
+        s.msaa_samples = new_msaa;
+        if (pass_changed || msaa_changed || depth_changed || resolution_changed || output_changed || fsr_toggled) {
+            s.targets.clear();
+            s.owned = 0;
+        }
+        if (pass_changed) {
+            for (auto [key, p] : s.pipelines)
+                vkDestroyPipeline(s.device, p, nullptr);
+            s.pipelines.clear();
+            if (s.single_render_pass) {
+                vkDestroyRenderPass(s.device, s.single_render_pass, nullptr);
+                s.single_render_pass = VK_NULL_HANDLE;
+            }
+            if (s.render_pass) {
+                vkDestroyRenderPass(s.device, s.render_pass, nullptr);
+                s.render_pass = VK_NULL_HANDLE;
+            }
+            s.render_pass = create_ge_render_pass(s, s.sample_count);
+            if (s.sample_count != VK_SAMPLE_COUNT_1_BIT)
+                s.single_render_pass = create_ge_render_pass(s, VK_SAMPLE_COUNT_1_BIT);
+        }
+        if (vcs_configuration().volumetric_clouds.enabled) {
+            if (!s.clouds.available) {
+                try {
+                    create_clouds(s);
+                } catch (const std::exception &e) {
+                    std::cerr << "[CloudWorks] disabled: " << e.what() << '\n';
+                    destroy_clouds(s);
+                }
+            } else {
+                const std::uint32_t divisor = std::clamp<std::uint32_t>(
+                    vcs_configuration().volumetric_clouds.downscale_div, 1u, 8u);
+                std::uint32_t expected_w = std::max(2u, (s.width + divisor - 1u) / divisor);
+                std::uint32_t expected_h = std::max(2u, (s.height + divisor - 1u) / divisor);
+                expected_w = (expected_w + 1u) & ~1u;
+                expected_h = (expected_h + 1u) & ~1u;
+                if (pass_changed) create_cloud_composite_pipelines(s);
+                if (resolution_changed || s.clouds.cloud_width != expected_w ||
+                    s.clouds.cloud_height != expected_h)
+                    create_cloud_targets(s);
+            }
+        } else if (s.clouds.available) {
+            destroy_clouds(s);
+        }
+        if (anisotropy_changed) {
+            for (auto [key, p] : s.samplers)
+                vkDestroySampler(s.device, p, nullptr);
+            s.samplers.clear();
+        }
+        if (resolution_changed || output_changed || fxaa_or_fsr_toggled) {
+            s.post_aa.reset();
+            s.post_upscaled.reset();
+            s.post_sharpened.reset();
+            if (s.fxaa || s.fsr) {
+                if (!s.post_pipeline) {
+                    create_postprocess();
+                } else {
+                    if (s.fxaa) s.post_aa = create_image(s.width, s.height, 1, false, false, true);
+                    if (s.fsr) {
+                        s.post_upscaled = create_image(s.output_width, s.output_height, 1, false, false, true);
+                        s.post_sharpened = create_image(s.output_width, s.output_height, 1, false, false, true);
+                    }
+                }
+            }
+        }
+        const auto readback_size = VkDeviceSize(s.output_width) * s.output_height * 4;
+        if (readback_size != s.readback[0].size) {
+            const bool had_second = s.readback[1].buffer != VK_NULL_HANDLE;
+            for (auto &buffer : s.readback) destroy_buffer(buffer);
+            s.published_readback_slot.reset();
+            s.rgba.clear();
+            create_buffer(s.readback[0], readback_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            if (had_second) {
+                try {
+                    create_buffer(s.readback[1], readback_size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+                } catch (...) {
+                    destroy_buffer(s.readback[1]);
+                }
+            }
+        }
+        s.generation.requested = next.frame_generation;
+        if (s.generation.active && (!s.generation.requested || output_changed)) {
+            destroy_frame_generation(s);
+            if (s.generation.requested && s.report.frame_generation_available)
+                create_frame_generation(s);
+        } else if (!s.generation.active && s.generation.requested && s.report.frame_generation_available) {
+            create_frame_generation(s);
+        }
+        s.last_configuration = next;
+        s.report.offscreen_width = s.width;
+        s.report.offscreen_height = s.height;
+        s.report.presentation_width = s.output_width;
+        s.report.presentation_height = s.output_height;
+        s.report.vulkan_msaa_samples = s.msaa_samples;
+        s.report.vulkan_depth_bits = s.depth_bits;
+        ++s.report.vulkan_live_reconfigures;
+        if (s.native_window && s.swapchain_extension_enabled && !s.window_copy_mode)
+            (void)create_vulkan_swapchain(s);
+        s.report.message = build_backend_status_message(s);
+        return true;
+    } catch (const std::exception &exception) {
+        error = exception.what();
+        return false;
+    }
+}
 bool ge_gpu_backend_set_frame_generation(bool enabled, std::string &error) {
     auto &s = state();
     if (enabled == s.generation.active) return true;
@@ -3513,9 +5821,11 @@ bool ge_gpu_backend_set_frame_generation(bool enabled, std::string &error) {
         } else {
             // Frame readback may still be pending. Preserve the real image and
             // its fence, while dropping the generated image and its history.
-            if (s.pending_submission)
-                check(vkWaitForFences(s.device, 1, &s.fence, VK_TRUE, 10'000'000'000ull),
-                      "frame generation fence");
+            for (auto &slot : s.frames) {
+                if (slot.submitted)
+                    check(vkWaitForFences(s.device, 1, &slot.fence, VK_TRUE, 10'000'000'000ull),
+                          "frame generation fence");
+            }
             destroy_frame_generation(s);
             if (s.report.message.ends_with(marker))
                 s.report.message.resize(s.report.message.size() - marker.size());
@@ -3527,10 +5837,15 @@ bool ge_gpu_backend_set_frame_generation(bool enabled, std::string &error) {
         return false;
     }
 }
-bool ge_gpu_backend_presents_directly() noexcept { return false; }
+bool ge_gpu_backend_presents_directly() noexcept {
+    const auto &s = state();
+    return s.enabled && s.swapchain != VK_NULL_HANDLE && !s.window_copy_mode;
+}
 std::uint32_t ge_gpu_backend_owned_framebuffer() noexcept { return state().owned; }
 std::uint32_t ge_gpu_backend_display_framebuffer() noexcept { return state().display; }
-bool ge_gpu_backend_copy_offscreen_rgba(std::span<std::byte>) noexcept { return false; }
+bool ge_gpu_backend_copy_offscreen_rgba(std::span<std::byte> out) noexcept {
+    return ge_gpu_backend_copy_game_frame_rgba(out);
+}
 void ge_gpu_backend_mark_window_presented() noexcept {
     state().report.gpu_frame_presented_to_window = true;
 }

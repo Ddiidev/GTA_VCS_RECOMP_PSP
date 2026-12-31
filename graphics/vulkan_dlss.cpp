@@ -94,14 +94,39 @@ bool VulkanDlss::evaluate(VkCommandBuffer command, const VulkanDlssImage &color,
 #endif
 }
 
-void VulkanDlss::shutdown() {
+void VulkanDlss::release_feature() {
+#if defined(_WIN32) && VCS_HAS_DLSS_SDK
+    if (module_ && context_) {
+        using ReleaseFeature = void (*)(void *);
+        if (const auto release_fn = symbol<ReleaseFeature>(module_, "VcsNgxReleaseFeature"))
+            release_fn(context_);
+    }
+#endif
+}
+
+void VulkanDlss::shutdown(bool process_exiting) {
 #if defined(_WIN32) && VCS_HAS_DLSS_SDK
     if (module_) {
-        using Shutdown = void (*)(void *);
-        if (context_)
-            if (const auto shutdown_fn = symbol<Shutdown>(module_, "VcsNgxShutdown")) shutdown_fn(context_);
-        FreeLibrary(static_cast<HMODULE>(module_));
+        if (context_) {
+            if (process_exiting) {
+                using ShutdownExit = void (*)(void *);
+                if (const auto shutdown_exit = symbol<ShutdownExit>(module_, "VcsNgxShutdownForExit")) {
+                    shutdown_exit(context_);
+                    context_ = nullptr;
+                }
+            }
+            if (context_) {
+                using Shutdown = void (*)(void *);
+                if (const auto shutdown_fn = symbol<Shutdown>(module_, "VcsNgxShutdown"))
+                    shutdown_fn(context_);
+                context_ = nullptr;
+            }
+        }
+        if (!process_exiting)
+            FreeLibrary(static_cast<HMODULE>(module_));
     }
+#else
+    (void)process_exiting;
 #endif
     module_ = nullptr;
     context_ = nullptr;

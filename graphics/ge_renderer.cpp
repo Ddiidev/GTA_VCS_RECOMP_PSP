@@ -4385,11 +4385,8 @@ bool render_ge_primitive(psprecomp::GuestMemory &memory,
                 PhaseTimer submit_timer(g_ge_texture_submit_ns);
                 uploaded = dx12_upload_replacement(gpu_draw, replacement);
 #else
-                {
-                    PhaseTimer decode_timer(g_ge_texture_decode_ns);
-                    decoded.assign(replacement.pixels.begin(), replacement.pixels.end());
-                }
-                uploaded = submit_texture(replacement.width, replacement.height, replacement.levels);
+                PhaseTimer submit_timer(g_ge_texture_submit_ns);
+                uploaded = vulkan_upload_replacement(gpu_draw, replacement);
 #endif
             }
             if (!uploaded) gpu_draw.texture_replacement_id = 0u;
