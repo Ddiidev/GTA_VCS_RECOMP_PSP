@@ -67,16 +67,67 @@ GraphicsPanelAction draw_graphics_panel(GraphicsPanelState &state) {
         }
         ImGui::EndDisabled();
         help(description);
+        description = label("MSAA", "Hardware multisample antialiasing. Unavailable while temporal upscaling (DLSS or FSR temporal) is active.");
+        const unsigned msaa_levels[]{1u, 2u, 4u, 8u};
+        int msaa_idx = 0;
+        for (int i = 0; i < 4; ++i)
+            if (msaa_levels[i] <= s.rendering.msaa) msaa_idx = i;
+        ImGui::BeginDisabled(s.rendering.dlss != DlssQuality::Off || s.rendering.fsr_temporal != Fsr1Quality::Off);
+        if (ImGui::Combo("##msaa", &msaa_idx, "Off (1x)\0" "2x\0" "4x\0" "8x\0"))
+            s.rendering.msaa = msaa_levels[msaa_idx];
+        ImGui::EndDisabled();
+        help(description);
+        description = label("Depth precision", "Selects hardware depth buffer precision. 24-bit is recommended for GTA VCS geometry.");
+        const unsigned depth_levels[]{16u, 24u, 32u};
+        int depth_idx = 1;
+        for (int i = 0; i < 3; ++i)
+            if (depth_levels[i] == s.rendering.depth_precision) depth_idx = i;
+        if (ImGui::Combo("##depth", &depth_idx, "16-bit\0" "24-bit (recommended)\0" "32-bit\0"))
+            s.rendering.depth_precision = depth_levels[depth_idx];
+        help(description);
+        description = label("FXAA", "Fast approximate post-process antialiasing.");
+        ImGui::Checkbox("##fxaa", &s.rendering.smaa);
+        help(description);
+        description = label("AMD FSR", "AMD FidelityFX Super Resolution scaling (spatial FSR 1 or temporal FSR when supported).");
+        if (s.fsr_temporal_available) {
+            int fsr_choice = s.rendering.fsr1 != Fsr1Quality::Off
+                ? 3 + static_cast<int>(s.rendering.fsr1)
+                : static_cast<int>(s.rendering.fsr_temporal);
+            if (ImGui::Combo("##fsr", &fsr_choice,
+                             "Off\0" "Temporal - Balanced\0" "Temporal - Quality\0" "Temporal - Ultra\0"
+                             "FSR 1 - Moderate\0" "FSR 1 - Quality\0" "FSR 1 - Ultra\0")) {
+                s.rendering.fsr_temporal = fsr_choice <= 3 ? Fsr1Quality(fsr_choice) : Fsr1Quality::Off;
+                s.rendering.fsr1 = fsr_choice > 3 ? Fsr1Quality(fsr_choice - 3) : Fsr1Quality::Off;
+                if (s.rendering.fsr1 != Fsr1Quality::Off || s.rendering.fsr_temporal != Fsr1Quality::Off)
+                    s.rendering.dlss = DlssQuality::Off;
+            }
+        } else {
+            int fsr1 = static_cast<int>(s.rendering.fsr1);
+            if (ImGui::Combo("##fsr", &fsr1, "Off\0" "FSR 1 - Moderate\0" "FSR 1 - Quality\0" "FSR 1 - Ultra\0")) {
+                s.rendering.fsr1 = Fsr1Quality(fsr1);
+                s.rendering.fsr_temporal = Fsr1Quality::Off;
+                if (s.rendering.fsr1 != Fsr1Quality::Off) s.rendering.dlss = DlssQuality::Off;
+            }
+        }
+        help(description);
         if (s.dlss_available) {
             description = label("NVIDIA DLSS", "Super Resolution temporal da NVIDIA. Requer uma GPU RTX, o suporte DLSS no build e vetores de movimento do renderizador. Os modos são Moderado, Qualidade e Alta qualidade.");
             int dlss = static_cast<int>(s.rendering.dlss);
-            if (ImGui::Combo("##dlss", &dlss, "Desligado\0Moderado\0Qualidade\0Alta qualidade\0"))
+            if (ImGui::Combo("##dlss", &dlss, "Desligado\0Moderado\0Qualidade\0Alta qualidade\0")) {
                 s.rendering.dlss = DlssQuality(dlss);
+                if (s.rendering.dlss != DlssQuality::Off)
+                    s.rendering.fsr1 = s.rendering.fsr_temporal = Fsr1Quality::Off;
+            }
             help(description);
         } else if (s.rendering.dlss != DlssQuality::Off) {
             // A configuration copied from another GPU must not lock resolution.
             label("NVIDIA DLSS", "Indisponível neste build ou adaptador.");
             if (ImGui::Button("Desligar DLSS")) s.rendering.dlss = DlssQuality::Off;
+        }
+        if (s.frame_generation_available) {
+            description = label("Frame generation", "Generates interpolated intermediate frames on GPU compute shaders.");
+            ImGui::Checkbox("##fg", &s.rendering.frame_generation);
+            help(description);
         }
         description = label("Fullscreen", "Fills the display with the game. Turn off to play in a window.");
         ImGui::Checkbox("##fullscreen", &s.fullscreen); help(description);

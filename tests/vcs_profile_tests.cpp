@@ -667,14 +667,23 @@ std::uint32_t point_pixel(const psprecomp::GuestMemory &memory, std::uint32_t x,
     return memory.load32(0x04000000u + (y * 8u + x) * 4u);
 }
 
-#if !defined(_WIN32)
+void set_raw_model_test_environment(const char *name, const char *value) {
+#ifdef _WIN32
+    require(_putenv_s(name, value ? value : "") == 0, name);
+#else
+    if (value) require(setenv(name, value, 1) == 0, name);
+    else require(unsetenv(name) == 0, name);
+#endif
+}
+
+#if defined(VCS_TEST_VULKAN_GE)
 void test_ge_indexed_packed_frontend() {
     // These controls are cached by the frontend on first use. After shutdown,
     // the software tests below still rasterize because no GPU backend is active.
-    setenv("PSPRECOMP_GE_GPU_HW_TRANSFORM", "1", 1);
-    setenv("PSPRECOMP_GE_GPU_SKIP_SOFTWARE_RASTER", "1", 1);
-    setenv("PSPRECOMP_GE_DIRECT_NONINDEXED_DRAW", "0", 1);
-    setenv("PSPRECOMP_DX12_PACKED_0115", "1", 1);
+    set_raw_model_test_environment("PSPRECOMP_GE_GPU_HW_TRANSFORM", "1");
+    set_raw_model_test_environment("PSPRECOMP_GE_GPU_SKIP_SOFTWARE_RASTER", "1");
+    set_raw_model_test_environment("PSPRECOMP_GE_DIRECT_NONINDEXED_DRAW", "0");
+    set_raw_model_test_environment("PSPRECOMP_DX12_PACKED_0115", "1");
     constexpr std::uint32_t vertices = 0x08040000u, indices = 0x08044000u;
     constexpr std::array<std::uint32_t, 6> order{0, 2, 1, 2, 3, 1};
     constexpr std::array<std::array<std::int16_t, 2>, 4> positions{{
@@ -769,14 +778,6 @@ void test_ge_indexed_packed_frontend() {
 #endif
 
 #if defined(VCS_TEST_VULKAN_GE) || defined(_WIN32)
-void set_raw_model_test_environment(const char *name, const char *value) {
-#ifdef _WIN32
-    require(_putenv_s(name, value) == 0, name);
-#else
-    require(setenv(name, value, 1) == 0, name);
-#endif
-}
-
 void test_ge_raw_model_frontend(int selected_case) {
     // Compare the real GE frontend in one binary with GPU model decode on/off.
     // Independent packed records cover integer/float attributes, eight bones,
@@ -1449,7 +1450,7 @@ int main(int argc, char **argv) {
         }
         require(vcs::detail::test_camera_basis("0.99267,-0.00756,-0.12062").forward[2]<-.12f,"replay retains captured downward pitch");
         test_texture_hash_validation();
-#if !defined(_WIN32)
+#if defined(VCS_TEST_VULKAN_GE)
         test_ge_indexed_packed_frontend();
 #endif
         test_framebuffer_formats();

@@ -435,7 +435,8 @@ unsigned WindowsPauseMenu::row_count() const {
     case Page::Controls: return draft.legacy ? controls_labels.size() : 2u;
     case Page::Gameplay: return gameplay_labels.size();
     case Page::Graphics:
-        return draft.rendering.backend == RenderingBackend::DirectX12 && draft.rendering.dx12_ge_color
+        return draft.rendering.backend == RenderingBackend::Vulkan ||
+                (draft.rendering.backend == RenderingBackend::DirectX12 && draft.rendering.dx12_ge_color)
             ? graphics_labels.size() : graphics_labels.size() - 1u;
     case Page::Audio: return draft.legacy ? audio_labels.size() : 1u;
     case Page::Accessibility: return draft.legacy ? accessibility_labels.size() : 1u;
@@ -620,12 +621,14 @@ PauseAction WindowsPauseMenu::activate(int direction) {
             distance = std::clamp(distance + step * 0.5f, kMinGraphicsDistance, kMaxGraphicsDistance);
         } else if (selected == 13) {
             auto &rendering = draft.rendering;
-            if (!rendering.dx12_window_copy && (rendering.smaa || rendering.fsr1 != Fsr1Quality::Off)) {
+            if (rendering.backend == RenderingBackend::DirectX12 && !rendering.dx12_window_copy &&
+                (rendering.smaa || rendering.fsr1 != Fsr1Quality::Off)) {
                 status = L"Desative FXAA e FSR 1 para usar a cópia assíncrona.";
                 break;
             }
             rendering.dx12_window_copy = !rendering.dx12_window_copy;
-            if (rendering.dx12_window_copy && rendering.frame_generation) {
+            if (rendering.backend == RenderingBackend::DirectX12 && rendering.dx12_window_copy &&
+                rendering.frame_generation) {
                 rendering.frame_generation = false;
                 status = L"A cópia assíncrona desativou o XeSS-FG.";
             }
@@ -889,10 +892,14 @@ void WindowsPauseMenu::draw(HDC dc, int width, int height) const {
         if (focused) draw_selection(dc, row);
         else fill(dc, row, i % 2 ? RGB(194, 232, 222) : paper);
         if (body_font) SelectObject(dc, body_font);
-        const auto *label = page == Page::Graphics && i == 7 &&
-            draft.rendering.backend == RenderingBackend::DirectX12
-            ? (draft.dlss_fg_supported ? L"Geração de quadros (DLSS-FG)" : L"Geração de quadros (XeSS-FG)")
-            : labels[i];
+        const auto *label = labels[i];
+        if (page == Page::Graphics && i == 7 &&
+            draft.rendering.backend == RenderingBackend::DirectX12) {
+            label = draft.dlss_fg_supported ? L"Geração de quadros (DLSS-FG)" : L"Geração de quadros (XeSS-FG)";
+        } else if (page == Page::Graphics && i == 13 &&
+                   draft.rendering.backend == RenderingBackend::Vulkan) {
+            label = L"Apresentação Vulkan";
+        }
         const int label_right = values[i].empty() ? row.right - 18 : 535;
         shadow_text(dc, label, {row.left + 18, row.top, label_right, row.bottom}, body);
         if (!values[i].empty()) {

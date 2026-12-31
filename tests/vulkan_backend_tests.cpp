@@ -1,11 +1,23 @@
 #include "ge_gpu_backend.hpp"
 #include "ge_temporal_math.hpp"
 #include "vcs_config.hpp"
+#include "vcs_hdr_post.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -799,6 +811,449 @@ void recycle_texture_burst_test() {
     pixel(32, 32, 0, 0, texture_count);
     shutdown_ge_gpu_backend();
 }
+void set_test_env(const char *name, const char *value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+void msaa_depth_widescreen_test() {
+    const auto saved_config = vcs_configuration();
+    const auto temp_dir = std::filesystem::temp_directory_path() / "vcs_vulkan_widescreen_test";
+    std::filesystem::create_directories(temp_dir);
+    {
+        std::ofstream ini(temp_dir / "VCSNative.ini");
+        ini << "[Display]\nResolutionMode=custom\nWidth=2560\nHeight=1080\n"
+               "[Widescreen]\nEnabled=true\nAspectRatio=21:9\n";
+    }
+    initialize_vcs_configuration(temp_dir);
+    set_test_env("PSPRECOMP_GE_BACKEND", nullptr);
+
+    VulkanBackendConfiguration config;
+    config.width = 64;
+    config.height = 64;
+    config.msaa = 4;
+    config.depth_precision = 24;
+    config.async_readback = false;
+    std::string error;
+    require(initialize_vulkan_backend(config, error), error.c_str());
+    ge_gpu_backend_set_display_framebuffer(0);
+    quad(draw(0), 0xff4080c0u);
+    finish();
+    const auto report = ge_gpu_backend_report();
+    require(report.vulkan_msaa_samples >= 1u && report.vulkan_msaa_samples <= 4u, "MSAA sample count within range");
+    if (report.vulkan_msaa_samples > 1u)
+        require(report.vulkan_resolves >= 1u, "MSAA render resolves to single-sample image");
+    require(report.vulkan_depth_bits == 24u || report.vulkan_depth_bits == 32u, "selected 24/32-bit depth format");
+    pixel(32, 32, 0xc0, 0x80, 0x40);
+
+    const auto hud = ge_gpu_backend_widescreen_hud(draw(0));
+    require(hud.shrink > 1.0f, "ultrawide widescreen HUD shrink is computed on Vulkan");
+    shutdown_ge_gpu_backend();
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    publish_graphics_configuration(saved_config);
+}
+
+void reconfigure_and_reserve_test() {
+    const auto saved_config = vcs_configuration();
+    set_test_env("PSPRECOMP_VULKAN_TEXTURE_RESERVE", "1");
+    set_test_env("PSPRECOMP_VULKAN_SIMULATE_DEVICE_LOST_ONCE", nullptr);
+    set_test_env("PSPRECOMP_GE_BACKEND", "vulkan");
+
+    auto cfg = saved_config;
+    cfg.initialized = true;
+    cfg.rendering.backend = RenderingBackend::Vulkan;
+    cfg.rendering.internal_resolution_mode = InternalResolutionMode::PspNative;
+    cfg.rendering.texture_cache_mb = 1024;
+    cfg.rendering.texture_cache_entries = 4096;
+    cfg.rendering.msaa = 1;
+    cfg.rendering.depth_precision = 32;
+    cfg.rendering.anisotropic_filtering = 1;
+    cfg.rendering.dlss = DlssQuality::Off;
+    cfg.rendering.fsr1 = Fsr1Quality::Off;
+    cfg.rendering.fsr_temporal = Fsr1Quality::Off;
+    cfg.rendering.smaa = false;
+    cfg.rendering.frame_generation = false;
+    cfg.rendering.performance_tuning = true;
+    publish_graphics_configuration(cfg);
+
+    std::string error;
+    require(initialize_ge_gpu_backend(error), error.c_str());
+    ge_gpu_backend_set_display_framebuffer(0);
+    const auto initial = ge_gpu_backend_report();
+    require(initial.vulkan_reserved_texture_images > 0u, "startup texture reserve allocates reusable images");
+
+    // 128x128 mip-1 matches {128, 1} in kGeReserveShapes.
+    auto tex = texture_draw(777, 128);
+    tex.texture_content_signature = 777;
+    std::vector<std::byte> pixels(128u * 128u * 4u);
+    for (std::size_t i = 0; i < 128u * 128u; ++i) {
+        pixels[i * 4u + 0u] = std::byte{200};
+        pixels[i * 4u + 1u] = std::byte{40};
+        pixels[i * 4u + 2u] = std::byte{90};
+        pixels[i * 4u + 3u] = std::byte{255};
+    }
+    require(ge_gpu_backend_upload_decoded_texture_chain_packed(tex, 128, 128, 1, std::move(pixels)),
+            "upload reserve-shaped texture");
+    quad(tex, 0xffffffffu);
+    require(!ge_gpu_backend_finish_color_frame(1), "async frame pending");
+    require(ge_gpu_backend_finish_color_frame(2), "async frame completed");
+    const auto after_upload = ge_gpu_backend_report();
+    require(after_upload.vulkan_reserved_texture_hits >= 1u, "reserved texture used instead of new allocation");
+    require(after_upload.resident_texture_bytes > 0u, "uploaded texture cached");
+    const auto before_reconfig_bytes = after_upload.resident_texture_bytes;
+
+    // Live reconfigure MSAA + Depth + Anisotropy while preserving texture cache.
+    cfg.rendering.msaa = 4;
+    cfg.rendering.depth_precision = 24;
+    cfg.rendering.anisotropic_filtering = 8;
+    publish_graphics_configuration(cfg);
+    require(ge_gpu_backend_reconfigure(error), error.c_str());
+    const auto reconfigured = ge_gpu_backend_report();
+    require(reconfigured.vulkan_live_reconfigures == 1u, "live reconfigure counter incremented");
+    require(reconfigured.resident_texture_bytes == before_reconfig_bytes,
+            "live reconfigure preserves resident VRAM texture cache");
+    require(ge_gpu_backend_texture_available(tex), "cached texture stays resident after reconfigure");
+    quad(tex, 0xffffffffu);
+    require(!ge_gpu_backend_finish_color_frame(3), "reconfigured async frame pending");
+    require(ge_gpu_backend_finish_color_frame(4), "reconfigured async frame completed");
+    const auto ready_pixels = ge_gpu_backend_game_frame_rgba();
+    require(ready_pixels.size() == 480u * 272u * 4u, "reconfigured frame output size matches");
+
+    // Simulated VK_ERROR_DEVICE_LOST recovery must keep Vulkan active.
+    set_test_env("PSPRECOMP_VULKAN_SIMULATE_DEVICE_LOST_ONCE", "1");
+    quad(draw(0), 0xff2266aau);
+    require(!ge_gpu_backend_finish_color_frame(5), "device lost triggers recovery cleanly");
+    set_test_env("PSPRECOMP_VULKAN_SIMULATE_DEVICE_LOST_ONCE", nullptr);
+    const auto recovered = ge_gpu_backend_report();
+    require(recovered.active == GeGpuBackendKind::Vulkan && recovered.vulkan_device_recoveries == 1u,
+            "Vulkan recovers from VK_ERROR_DEVICE_LOST without dropping to software");
+    quad(draw(0), 0xff10b040u);
+    require(!ge_gpu_backend_finish_color_frame(6), "post-recovery async frame pending");
+    require(ge_gpu_backend_finish_color_frame(7), "post-recovery async frame renders cleanly");
+
+    shutdown_ge_gpu_backend();
+    set_test_env("PSPRECOMP_VULKAN_TEXTURE_RESERVE", nullptr);
+    set_test_env("PSPRECOMP_GE_BACKEND", nullptr);
+    publish_graphics_configuration(saved_config);
+}
+
+#ifdef _WIN32
+void win32_swapchain_test() {
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"VcsVulkanSwapchainTest";
+    RegisterClassW(&wc);
+    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"Test",
+                                WS_POPUP, 0, 0, 320, 200, nullptr, nullptr, wc.hInstance, nullptr);
+    require(hwnd != nullptr, "create hidden Win32 window for swapchain test");
+
+    VulkanBackendConfiguration config;
+    config.width = 64;
+    config.height = 64;
+    config.async_readback = true;
+    std::string error;
+    set_test_env("PSPRECOMP_VULKAN_WINDOW_COPY", "0");
+    require(initialize_vulkan_backend(config, error), error.c_str());
+    ge_gpu_backend_set_display_framebuffer(0);
+    ge_gpu_backend_set_native_window(hwnd);
+    require(ge_gpu_backend_presents_directly(), "Win32 HWND attaches direct Vulkan swapchain");
+
+    quad(draw(0), 0xff309050u);
+    (void)ge_gpu_backend_finish_color_frame(10);
+    require(ge_gpu_backend_report().gpu_frame_presented_to_window,
+            "direct swapchain frame marks window presented");
+
+    SetWindowPos(hwnd, nullptr, 0, 0, 480, 272, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    quad(draw(0), 0xff503090u);
+    (void)ge_gpu_backend_finish_color_frame(11);
+    require(ge_gpu_backend_presents_directly(), "resized Win32 swapchain stays active");
+
+    // Simulate pause overlay detach -> fallback readback -> resume re-attach.
+    ge_gpu_backend_set_native_window(nullptr);
+    require(!ge_gpu_backend_presents_directly(), "detaching HWND disables direct present for pause UI");
+    quad(draw(0), 0xff1020f0u);
+    require(!ge_gpu_backend_finish_color_frame(12), "detached readback pending");
+    require(ge_gpu_backend_finish_color_frame(13), "detached readback completes cleanly");
+    pixel(32, 32, 0xf0, 0x20, 0x10);
+
+    ge_gpu_backend_set_native_window(hwnd);
+    require(ge_gpu_backend_presents_directly(), "re-attaching HWND restores direct Vulkan swapchain");
+
+    ge_gpu_backend_set_native_window(nullptr);
+    shutdown_ge_gpu_backend();
+    DestroyWindow(hwnd);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+
+    // Optional WindowCopy mode keeps swapchain disabled even with HWND attached.
+    HWND hwnd2 = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"Test",
+                                 WS_POPUP, 0, 0, 320, 200, nullptr, nullptr, wc.hInstance, nullptr);
+    RegisterClassW(&wc);
+    if (!hwnd2)
+        hwnd2 = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"Test",
+                                WS_POPUP, 0, 0, 320, 200, nullptr, nullptr, wc.hInstance, nullptr);
+    require(hwnd2 != nullptr, "create second hidden Win32 window");
+    set_test_env("PSPRECOMP_VULKAN_WINDOW_COPY", "1");
+    require(initialize_vulkan_backend(config, error), error.c_str());
+    ge_gpu_backend_set_native_window(hwnd2);
+    require(!ge_gpu_backend_presents_directly(), "PSPRECOMP_VULKAN_WINDOW_COPY=1 keeps readback mode");
+    ge_gpu_backend_set_native_window(nullptr);
+    shutdown_ge_gpu_backend();
+    set_test_env("PSPRECOMP_VULKAN_WINDOW_COPY", nullptr);
+    DestroyWindow(hwnd2);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+}
+#endif
+
+void upscale_world_canvas_test() {
+    const auto d960 = dx12_upscale_dimensions(960u, 544u, 2.0f, 480u, 272u);
+    require(d960.world_canvas_width == 480u && d960.world_canvas_height == 436u &&
+            d960.composed_canvas_width == 960u && d960.composed_canvas_height == 870u,
+            "512x320 world canvas ratios compute exact non-cropped dimensions");
+    const auto d1280 = dx12_upscale_dimensions(1280u, 720u, 1280.0f / 480.0f, 480u, 272u);
+    require(d1280.world_canvas_height > d1280.target_height && d1280.composed_canvas_height > d1280.upscale_output_height,
+            "720p upscale canvas allocates extra rows above 272 display height");
+
+    VulkanBackendConfiguration cfg;
+    cfg.width = 480u;
+    cfg.height = 272u;
+    cfg.output_width = 960u;
+    cfg.output_height = 544u;
+    cfg.fsr_temporal = true;
+    cfg.async_readback = false;
+    std::string error;
+    require(initialize_vulkan_backend(cfg, error), error.c_str());
+    const auto report = ge_gpu_backend_report();
+    if (!report.fsr_temporal_available) {
+        shutdown_ge_gpu_backend();
+        return;
+    }
+
+    ge_gpu_backend_set_display_framebuffer(0x00044000u);
+    GeGpuDrawDescriptor clear = draw(0x00088000u);
+    clear.framebuffer_stride = 512u;
+    clear.scissor_x1 = 479;
+    clear.scissor_y1 = 319;
+    clear.clear_mode = true;
+    clear.clear_color = clear.clear_depth = true;
+    quad(clear, 0xff204080u, 0.0f, 0.0f, 480.0f, 0.0f, 272.0f);
+
+    GeGpuDrawDescriptor world = draw(0x00088000u);
+    world.through = false;
+    world.framebuffer_stride = 512u;
+    world.scissor_x1 = 479;
+    world.scissor_y1 = 319;
+    world.depth_test_enabled = true;
+    world.depth_write_enabled = true;
+    world.depth_function = 1u;
+    GeGpuHardwareTransform tr{};
+    tr.model_to_clip = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    tr.viewport_scale_x = 240.0f;
+    tr.viewport_scale_y = -136.0f;
+    tr.viewport_scale_z = 32767.0f;
+    tr.viewport_center_x = 240.0f;
+    tr.viewport_center_y = 136.0f;
+    tr.viewport_center_z = 32767.0f;
+    std::array<GeGpuVertex, 6> tris;
+    const std::array<std::array<float, 2>, 6> xy{{
+        {-1,-1},{1,-1},{-1,1},{1,-1},{1,1},{-1,1}}};
+    for (std::size_t i = 0u; i < 6u; ++i) {
+        tris[i].x = xy[i][0];
+        tris[i].y = xy[i][1];
+        tris[i].z = 0.0f;
+        tris[i].rgba = 0xff20c0e0u;
+    }
+    const std::array<float, 12> view{1,0,0,0, 0,1,0,0, 0,0,1,0};
+    const std::array<float, 16> proj{1,0,0,0, 0,1,0,0, 0,0,1,-1, 0,0,0,0};
+    const std::array<float, 6> vp{240.0f, -136.0f, 240.0f, 136.0f, 0.0f, 0.0f};
+    const std::array<float, 2> dvp{32767.0f, 32767.0f};
+    ge_gpu_backend_record_draw(clear);
+    ge_gpu_backend_record_draw(world);
+    ge_gpu_backend_observe_camera(view, proj, vp, {0,0,10}, world, 6u, dvp);
+    ge_gpu_backend_accumulate_hardware_triangles(world, tr, tris, {});
+
+    GeGpuDrawDescriptor blit = draw(0x00044000u);
+    blit.texture_enabled = true;
+    blit.texture_address = 0x00088000u;
+    blit.texture_buffer_width = 512u;
+    blit.texture_width = 512u;
+    blit.texture_height = 512u;
+    blit.texture_function = 3u;
+    blit.scissor_x1 = 479;
+    blit.scissor_y1 = 271;
+    std::array<GeGpuVertex, 6> bverts;
+    const std::array<std::array<float, 2>, 6> dst{{
+        {0,0},{480,0},{0,272},{480,0},{480,272},{0,272}}};
+    for (std::size_t i = 0u; i < 6u; ++i) {
+        bverts[i].x = dst[i][0];
+        bverts[i].y = dst[i][1];
+        bverts[i].u = dst[i][0];
+        bverts[i].v = dst[i][1];
+        bverts[i].rgba = 0xffffffffu;
+    }
+    ge_gpu_backend_record_draw(blit);
+    ge_gpu_backend_accumulate_color_triangles(blit, bverts);
+
+    require(ge_gpu_backend_finish_color_frame(20), "upscaled world canvas frame completed");
+    const auto rgba = ge_gpu_backend_game_frame_rgba();
+    require(rgba.size() == 960u * 544u * 4u, "upscaled canvas frame output matches 960x544");
+    const auto non_black = [&](std::uint32_t x, std::uint32_t y) {
+        const std::size_t o = (std::size_t(y) * 960u + x) * 4u;
+        return int(rgba[o]) + int(rgba[o + 1]) + int(rgba[o + 2]) > 30;
+    };
+    require(non_black(100u, 100u) && non_black(860u, 500u),
+            "upscaled 512x320 world canvas covers top-left and bottom-right without cropping");
+    shutdown_ge_gpu_backend();
+}
+
+void cloudworks_pass_test() {
+    const auto saved_config = vcs_configuration();
+    const auto temp_dir = std::filesystem::temp_directory_path() / "vcs_cloudworks_vulkan_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    {
+        std::ofstream vcs_ini(temp_dir / "VCSNative.ini");
+        vcs_ini << "[Rendering]\nBackend=Vulkan\n";
+        std::ofstream ps_ini(temp_dir / "ProperShaders.ini");
+        ps_ini << "[VolumetricClouds]\nEnabled=true\nLayers=2\nDownscaleDiv=2\nOpacity=1.0\n"
+                  "CoverageLow=0.95\nCoverageMid=0.95\nCoverageHigh=0.95\n";
+    }
+    set_test_env("PSPRECOMP_CONFIG", (temp_dir / "VCSNative.ini").string().c_str());
+    initialize_vcs_configuration(temp_dir);
+    set_test_env("PSPRECOMP_CONFIG", nullptr);
+    set_test_env("PSPRECOMP_GE_BACKEND", nullptr);
+
+    VulkanBackendConfiguration cfg;
+    cfg.width = 480u;
+    cfg.height = 272u;
+    cfg.async_readback = false;
+    std::string error;
+    require(initialize_vulkan_backend(cfg, error), error.c_str());
+    const auto rep = ge_gpu_backend_report();
+    require(rep.volumetric_clouds_active && rep.message.find("CloudWorks") != std::string::npos,
+            "CloudWorks reports active when ProperShaders.ini enables VolumetricClouds");
+
+    ge_gpu_backend_set_display_framebuffer(0x00088000u);
+    GeGpuDrawDescriptor clear = draw(0x00088000u);
+    clear.clear_mode = true;
+    clear.clear_color = clear.clear_depth = true;
+    clear.scissor_x1 = 479;
+    clear.scissor_y1 = 271;
+    quad(clear, 0xff000000u, 0.0f, 0.0f, 480.0f, 0.0f, 272.0f);
+
+    // Opaque ground on bottom-left (high depth = occludes sky; depth test ALWAYS on left half).
+    GeGpuDrawDescriptor geom = draw(0x00088000u);
+    geom.through = false;
+    geom.depth_test_enabled = true;
+    geom.depth_write_enabled = true;
+    geom.depth_function = 7u; // GREATER_EQUAL
+    geom.scissor_x1 = 479;
+    geom.scissor_y1 = 271;
+    GeGpuHardwareTransform tr{};
+    tr.model_to_clip = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    tr.viewport_scale_x = 240.0f;
+    tr.viewport_scale_y = -136.0f;
+    tr.viewport_scale_z = 32767.0f;
+    tr.viewport_center_x = 240.0f;
+    tr.viewport_center_y = 136.0f;
+    tr.viewport_center_z = 32767.0f;
+    std::array<GeGpuVertex, 6> ground;
+    const std::array<std::array<float, 2>, 6> xy{{
+        {-1.0f,-1.0f},{0.0f,-1.0f},{-1.0f,0.0f},{0.0f,-1.0f},{0.0f,0.0f},{-1.0f,0.0f}}};
+    for (std::size_t i = 0u; i < 6u; ++i) {
+        ground[i].x = xy[i][0];
+        ground[i].y = xy[i][1];
+        ground[i].z = 0.5f;
+        ground[i].rgba = 0xff224411u;
+    }
+    const std::array<float, 12> view{1,0,0, 0,0,-1, 0,1,0, 0,0,0};
+    const std::array<float, 16> proj{1.5f,0,0,0, 0,2.0f,0,0, 0,0,0.01f,-1.0f, 0,0,1.0f,0};
+    const std::array<float, 6> vp{240.0f, -136.0f, 240.0f, 136.0f, 0.0f, 0.0f};
+    const std::array<float, 2> dvp{32767.0f, 32767.0f};
+    ge_gpu_backend_record_draw(clear);
+    ge_gpu_backend_record_draw(geom);
+    ge_gpu_backend_observe_camera(view, proj, vp, {0.0f, 0.0f, 20.0f}, geom, 6u, dvp);
+    ge_gpu_backend_accumulate_hardware_triangles(geom, tr, ground, {});
+
+    // FadingEntities boundary batch (depth test on, depth write off) triggers injection.
+    GeGpuDrawDescriptor fading = draw(0x00088000u);
+    fading.depth_test_enabled = true;
+    fading.depth_write_enabled = false;
+    fading.depth_function = 7u;
+    fading.scissor_x1 = 479;
+    fading.scissor_y1 = 271;
+    quad(fading, 0x00000000u, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+
+    require(ge_gpu_backend_finish_color_frame(30), "CloudWorks frame rendered cleanly");
+    const auto rgba = ge_gpu_backend_game_frame_rgba();
+    require(rgba.size() == 480u * 272u * 4u, "CloudWorks frame size matches 480x272");
+    // Unoccluded sky (top-right, depth==0) should receive atmospheric/cloud luminance,
+    // while occluded ground on bottom-left stays green-ish (0x11,0x44,0x22).
+    const std::size_t sky_off = (40u * 480u + 400u) * 4u;
+    const std::size_t gnd_off = (200u * 480u + 80u) * 4u;
+    const int sky_sum = int(rgba[sky_off]) + int(rgba[sky_off + 1]) + int(rgba[sky_off + 2]);
+    require(sky_sum > 10, "CloudWorks renders atmospheric clouds onto depth==0 sky pixels");
+    require(std::abs(int(rgba[gnd_off + 1]) - 0x44) <= 2,
+            "CloudWorks depth test preserves occluded foreground geometry");
+
+    shutdown_ge_gpu_backend();
+    publish_graphics_configuration(saved_config);
+    std::filesystem::remove_all(temp_dir, ec);
+}
+
+void simulate_hdr_toggle_test() {
+    const auto temp_dir = std::filesystem::temp_directory_path() / "vcs_hdr_vulkan_test";
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+    const auto ini_path = temp_dir / "ProperShaders.ini";
+    {
+        std::ofstream ps_ini(ini_path);
+        ps_ini << "[SimulateHDR]\nEnabled=true\nTonemap=Timothy\nBloomOpacity=0.8\nBloomIntensity=0.8\n"
+                  "BloomSensitivity=1.2\nBloomThreshold=0.2\nGammaIn=2.2\nGammaOut=0.4545\n";
+    }
+    hdr_post_configure(ini_path);
+    require(hdr_post_enabled(), "hdr_post_configure enables SimulateHDR from [SimulateHDR]");
+
+    VulkanBackendConfiguration cfg;
+    cfg.width = 128u;
+    cfg.height = 128u;
+    cfg.async_readback = false;
+    std::string error;
+    require(initialize_vulkan_backend(cfg, error), error.c_str());
+    ge_gpu_backend_set_display_framebuffer(0u);
+    auto render_scene = [&]() {
+        GeGpuDrawDescriptor d = draw(0u);
+        d.scissor_x1 = 479;
+        d.scissor_y1 = 271;
+        quad(d, 0xff101010u, 0.0f, 0.0f, 480.0f, 0.0f, 272.0f);
+        quad(d, 0xffffffffu, 0.0f, 180.0f, 300.0f, 102.0f, 170.0f);
+        require(ge_gpu_backend_finish_color_frame(40), "SimulateHDR frame rendered");
+    };
+    render_scene();
+    const auto hdr_rgba = ge_gpu_backend_game_frame_rgba();
+    require(hdr_rgba.size() == 128u * 128u * 4u, "SimulateHDR readback dimensions match");
+    const std::size_t halo_off = (44u * 128u + 64u) * 4u;
+    const int hdr_halo = int(hdr_rgba[halo_off]) + int(hdr_rgba[halo_off + 1]) + int(hdr_rgba[halo_off + 2]);
+    require(hdr_halo > 0x38, "SimulateHDR bloom radiates around bright patch");
+
+    hdr_post_configure({});
+    require(!hdr_post_enabled(), "hdr_post_configure clears SimulateHDR when disabled");
+    render_scene();
+    const auto plain_rgba = ge_gpu_backend_game_frame_rgba();
+    require(std::abs(int(plain_rgba[halo_off]) - 0x10) <= 1 &&
+            std::abs(int(plain_rgba[halo_off + 1]) - 0x10) <= 1,
+            "Disabling SimulateHDR restores unmodified scene pixels");
+
+    shutdown_ge_gpu_backend();
+    std::filesystem::remove_all(temp_dir, ec);
+}
 } // namespace
 int main() {
     try {
@@ -1063,6 +1518,15 @@ int main() {
         temporal_scene_test(false);
         temporal_scene_test(true);
         std::cout << "Pre-overlay color, depth and camera capture passed\n";
+        msaa_depth_widescreen_test();
+        reconfigure_and_reserve_test();
+#ifdef _WIN32
+        win32_swapchain_test();
+#endif
+        upscale_world_canvas_test();
+        cloudworks_pass_test();
+        simulate_hdr_toggle_test();
+        std::cout << "MSAA, depth precision, widescreen HUD, texture reserve, live reconfigure, device-lost recovery, swapchain, 512x320 canvas, CloudWorks and SimulateHDR passed\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
