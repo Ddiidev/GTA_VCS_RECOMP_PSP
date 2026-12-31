@@ -1,0 +1,100 @@
+name: Windows x64
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up MSYS2 MinGW-w64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-7zip
+
+      - name: Expose MSYS2 MinGW-w64 binaries on PATH
+        shell: msys2 {0}
+        run: |
+          cygpath -w /mingw64/bin >> "$GITHUB_PATH"
+
+      - name: Configure and build import tools and runtime tests
+        shell: msys2 {0}
+        run: |
+          PYTHON_EXE="$(cygpath -m "$pythonLocation/python.exe")"
+          cmake -S . -B build-import -G Ninja \
+            -DCMAKE_CXX_COMPILER=/mingw64/bin/g++.exe \
+            -DCMAKE_C_COMPILER=/mingw64/bin/gcc.exe \
+            "-DPython3_EXECUTABLE=$PYTHON_EXE" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVCS_IMPORT_ONLY=ON \
+            -DVCS_BUILD_RECOMPILER=ON \
+            -DPSPRECOMP_BUILD_TESTS=ON \
+            -DPSPRECOMP_BUILD_PROFILE_TESTS=OFF \
+            -DPSPRECOMP_ENABLE_SANITIZERS=OFF
+          cmake --build build-import --target vcs_recomp vcs_export_boot_image psprecomp_tests --parallel 4
+
+      - name: Run CTest
+        shell: msys2 {0}
+        run: |
+          ctest --test-dir build-import --output-on-failure
+
+      - name: Run Python unit test suites
+        run: |
+          python -m unittest -v tests/import_game_tests.py tests/packaging_tests.py tests/launch_tests.py tests/world_catalog_tests.py
+
+      - name: Stage prebuilt Windows tools and MinGW runtime DLLs
+        shell: msys2 {0}
+        run: |
+          mkdir -p dist/prebuilt-tools
+          cp build-import/tools/recompiler/vcs_recomp.exe dist/prebuilt-tools/
+          cp build-import/vcs_export_boot_image.exe dist/prebuilt-tools/
+          for dll in libgcc_s_seh-1.dll libstdc++-6.dll libwinpthread-1.dll; do
+            if [ -f "/mingw64/bin/$dll" ]; then
+              cp "/mingw64/bin/$dll" dist/prebuilt-tools/
+            fi
+          done
+
+      - name: Package clean Option 2 setup bundle (no game data)
+        run: |
+          $bundle = "dist\VCSNative-windows-x64"
+          New-Item -ItemType Directory -Force -Path "$bundle\ISO","$bundle\prebuilt-tools" | Out-Null
+          git archive --format=tar HEAD | tar -xf - -C $bundle
+          Copy-Item "dist\prebuilt-tools\*" "$bundle\prebuilt-tools\" -Force
+          Compress-Archive -Path $bundle -DestinationPath "dist\VCSNative-windows-x64-setup.zip" -Force
+
+      - name: Upload Windows x64 setup bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VCSNative-windows-x64-setup
+          path: dist\VCSNative-windows-x64-setup.zip
+
+      - name: Attach bundle to GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist\VCSNative-windows-x64-setup.zip
