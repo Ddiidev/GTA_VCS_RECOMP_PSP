@@ -6,12 +6,15 @@ import struct
 import sys
 import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
-from prepare_world_catalog import index_world, position, cell, origin
+from prepare_world_catalog import index_world, position, cell, origin, psp_game_directory
 
-RUNDATA = Path(__file__).resolve().parents[1]/'assets/game/PSP_GAME/USRDIR/RUNDATA'
+try:
+    RUNDATA = psp_game_directory(Path(__file__).resolve().parents[1] / 'assets/game') / 'USRDIR/RUNDATA'
+except FileNotFoundError:
+    RUNDATA = None
 
 class WorldCatalogTests(unittest.TestCase):
-    @unittest.skipUnless((RUNDATA/'MAINLA.IMG').is_file(), 'requires private original game data')
+    @unittest.skipUnless(RUNDATA and (RUNDATA/'MAINLA.IMG').is_file(), 'requires private original game data')
     def test_all_sectors_keep_membership_and_transforms(self):
         for name in ('MAINLA', 'BEACH'):
             _, _, variants, sectors = index_world((RUNDATA/(name+'.LVZ')).read_bytes(),

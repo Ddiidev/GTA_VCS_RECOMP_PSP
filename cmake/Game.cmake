@@ -250,6 +250,13 @@ set(VCS_HOST_SOURCES
     graphics/dx12_presenter.cpp
 )
 
+# A locally prepared PSP_GAME may already be the contents of assets/game.
+set(VCS_PSP_GAME_DIR "${VCS_PROFILE_DIR}/assets/game/PSP_GAME")
+# Cross tests run against the target's existing nested installation.
+if(NOT CMAKE_CROSSCOMPILING AND NOT IS_DIRECTORY "${VCS_PSP_GAME_DIR}/USRDIR"
+        AND IS_DIRECTORY "${VCS_PROFILE_DIR}/assets/game/USRDIR")
+    set(VCS_PSP_GAME_DIR "${VCS_PROFILE_DIR}/assets/game")
+endif()
 add_subdirectory(patches)
 
 function(vcs_target_common target)
@@ -493,6 +500,10 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
         "${VCS_PROFILE_DIR}/tests/world_catalog_tests.py")
     add_test(NAME vcs_packaging_tests COMMAND "${Python3_EXECUTABLE}"
         "${VCS_PROFILE_DIR}/tests/packaging_tests.py")
+    if(NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME vcs_launch_tests COMMAND "${Python3_EXECUTABLE}" -B
+            "${VCS_PROFILE_DIR}/tests/launch_tests.py")
+    endif()
     if(WIN32 AND Python3_VERSION VERSION_GREATER_EQUAL "3.10")
         add_test(NAME vcs_windows_frame_pacing_tests COMMAND "${Python3_EXECUTABLE}" -B
             "${VCS_PROFILE_DIR}/tests/windows_frame_pacing_tests.py")
@@ -519,7 +530,7 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     add_test(NAME vcs_atrac_metadata_tests COMMAND vcs_atrac_stream_tests)
     # The disc dump is optional/private; synthetic metadata tests always run.
     foreach(clip NEWS_1 NEWS_2 CROWD CONSTRUCTION)
-        set(atrac_fixture "${VCS_PROFILE_DIR}/assets/game/PSP_GAME/USRDIR/AUDIO/MUSIC/${clip}.AT3")
+        set(atrac_fixture "${VCS_PSP_GAME_DIR}/USRDIR/AUDIO/MUSIC/${clip}.AT3")
         if(EXISTS "${atrac_fixture}" AND NOT CMAKE_CROSSCOMPILING)
             add_test(NAME vcs_atrac_${clip}_tests COMMAND vcs_atrac_stream_tests "${atrac_fixture}")
         endif()
@@ -559,9 +570,9 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     add_executable(vcs_boot_image_tests tests/boot_image_tests.cpp)
     target_link_libraries(vcs_boot_image_tests PRIVATE vcs_boot_image)
     add_test(NAME vcs_boot_image_tests COMMAND vcs_boot_image_tests)
-    if(EXISTS "${VCS_PROFILE_DIR}/assets/game/PSP_GAME/SYSDIR/EBOOT_DECRYPTED.ELF")
+    if(EXISTS "${VCS_PSP_GAME_DIR}/SYSDIR/EBOOT_DECRYPTED.ELF")
         add_test(NAME vcs_boot_image_reference_tests COMMAND vcs_boot_image_tests
-            "${VCS_PROFILE_DIR}/assets/game/PSP_GAME/SYSDIR/EBOOT_DECRYPTED.ELF")
+            "${VCS_PSP_GAME_DIR}/SYSDIR/EBOOT_DECRYPTED.ELF")
     endif()
     add_executable(vcs_texture_tests tests/texture_replacement_tests.cpp
         graphics/texture_replacements.cpp graphics/graphics_settings.cpp host/vcs_config.cpp

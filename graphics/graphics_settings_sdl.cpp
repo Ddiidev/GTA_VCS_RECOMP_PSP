@@ -67,15 +67,16 @@ GraphicsPanelAction draw_graphics_panel(GraphicsPanelState &state) {
         }
         ImGui::EndDisabled();
         help(description);
-        description = label("NVIDIA DLSS", "Super Resolution temporal da NVIDIA. Requer uma GPU RTX, o suporte DLSS no build e vetores de movimento do renderizador. Os modos são Moderado, Qualidade e Alta qualidade.");
-        int dlss = static_cast<int>(s.rendering.dlss);
-        ImGui::BeginDisabled(!s.dlss_available);
-        if (ImGui::Combo("##dlss", &dlss, "Desligado\0Moderado\0Qualidade\0Alta qualidade\0"))
-            s.rendering.dlss = DlssQuality(dlss);
-        ImGui::EndDisabled();
-        help(description);
-        if (!s.dlss_available) {
-            ImGui::SameLine(); ImGui::TextDisabled("indisponível neste build/adaptador");
+        if (s.dlss_available) {
+            description = label("NVIDIA DLSS", "Super Resolution temporal da NVIDIA. Requer uma GPU RTX, o suporte DLSS no build e vetores de movimento do renderizador. Os modos são Moderado, Qualidade e Alta qualidade.");
+            int dlss = static_cast<int>(s.rendering.dlss);
+            if (ImGui::Combo("##dlss", &dlss, "Desligado\0Moderado\0Qualidade\0Alta qualidade\0"))
+                s.rendering.dlss = DlssQuality(dlss);
+            help(description);
+        } else if (s.rendering.dlss != DlssQuality::Off) {
+            // A configuration copied from another GPU must not lock resolution.
+            label("NVIDIA DLSS", "Indisponível neste build ou adaptador.");
+            if (ImGui::Button("Desligar DLSS")) s.rendering.dlss = DlssQuality::Off;
         }
         description = label("Fullscreen", "Fills the display with the game. Turn off to play in a window.");
         ImGui::Checkbox("##fullscreen", &s.fullscreen); help(description);

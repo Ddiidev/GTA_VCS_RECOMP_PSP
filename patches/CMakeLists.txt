@@ -40,9 +40,9 @@ if(PSPRECOMP_BUILD_PROFILE_TESTS)
     add_test(NAME vcs_mission_fps_aot_tests COMMAND vcs_mission_fps_aot_tests)
     set_tests_properties(vcs_mission_fps_aot_tests PROPERTIES TIMEOUT 30)
     # Uses the user's extracted scripts in place; no game data becomes a fixture.
-    if(EXISTS "${PROJECT_SOURCE_DIR}/assets/game/PSP_GAME/USRDIR/RUNDATA/MAIN.SCM")
+    if(EXISTS "${VCS_PSP_GAME_DIR}/USRDIR/RUNDATA/MAIN.SCM")
         add_test(NAME vcs_mission_fps_real_scripts COMMAND vcs_mission_fps_tests
-            "${PROJECT_SOURCE_DIR}/assets/game/PSP_GAME/USRDIR/RUNDATA/MAIN.SCM")
+            "${VCS_PSP_GAME_DIR}/USRDIR/RUNDATA/MAIN.SCM")
     endif()
 endif()
 

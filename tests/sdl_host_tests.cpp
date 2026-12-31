@@ -148,7 +148,8 @@ int main() {
             SDL_PushEvent(&e);
         });
         bool applied=false;
-        const bool opened=vcs::display_window_graphics_panel([&](const auto &, std::string &){applied=true;return true;});
+        const bool opened = vcs::display_window_graphics_panel(
+            [&](const vcs::GraphicsSettings &, bool, std::string &) { applied = true; return true; });
         cancel_panel.join();
         require(opened && !applied,"F10 panel opens, Escape cancels without applying");
         require(!(vcs::display_window_input().buttons & 8),"panel Escape never leaks into PSP Start");

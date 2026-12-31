@@ -16,6 +16,16 @@ MAGIC = b'VCSWLD02'
 ROWS = 36
 
 
+def psp_game_directory(root):
+    """Accept an extracted disc root or a checkout containing PSP_GAME's contents."""
+    root = Path(root)
+    if (root / 'PSP_GAME/USRDIR').is_dir():
+        return root / 'PSP_GAME'
+    if (root / 'USRDIR').is_dir():
+        return root
+    raise FileNotFoundError(f'Expected PSP_GAME/USRDIR or USRDIR in {root}')
+
+
 def cell(x, y):
     row = math.floor((y + 2000) / 108.25)
     return math.floor((x + 2400) / 125 + (row & 1) * .5), row
@@ -120,8 +130,8 @@ def build(lvz, img):
 
 def prepare(source, destination):
     source, destination = Path(source).resolve(), Path(destination).absolute()
+    rundata = psp_game_directory(source) / 'USRDIR/RUNDATA'
     destination.mkdir(parents=True, exist_ok=True)
-    rundata = source/'PSP_GAME/USRDIR/RUNDATA'
     builder_hash = hashlib.sha256(Path(__file__).read_bytes() +
         Path(__file__).with_name('prepare_world_streaming.py').read_bytes()).hexdigest()
     manifest = destination/'manifest.json'

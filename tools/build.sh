@@ -9,16 +9,7 @@ fi
 build_dir="${1:-${source_root}/build}"
 configure_args=()
 if [[ "$(uname -s)" == Darwin ]]; then
-  if [[ -n "${CXX:-}" ]]; then
-    compiler="$CXX"
-  elif [[ -x "$(brew --prefix llvm@21 2>/dev/null)/bin/clang++" ]]; then
-    compiler="$(brew --prefix llvm@21)/bin/clang++"
-  else
-    compiler="$(brew --prefix llvm)/bin/clang++"
-  fi
-  sdk="$(xcrun --sdk macosx --show-sdk-path)"
-  configure_args+=("-DCMAKE_CXX_COMPILER=$compiler" "-DCMAKE_OSX_SYSROOT=$sdk"
-    "-DCMAKE_CXX_FLAGS=${CXXFLAGS:-} -nostdinc++ -isystem \"$sdk/usr/include/c++/v1\"")
+  configure_args+=(-C "$source_root/cmake/AppleSilicon.cmake")
 fi
 cmake -S "$source_root" -B "$build_dir" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
